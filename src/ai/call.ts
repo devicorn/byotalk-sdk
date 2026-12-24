@@ -51,6 +51,8 @@ export class CallLink {
   private connection = 0;
   /** Everybody else in the call. */
   private readonly others = new Set<string>();
+  /** Left since the last join request: the answer to it may still name them. */
+  private readonly departed = new Set<string>();
   private present = false;
   private opened = false;
   private greet = false;
@@ -135,12 +137,14 @@ export class CallLink {
     this.signaling = signaling;
     try {
       await signaling.open(grant.url);
+      // From here on people come and go: the lists change with every notice, also before `join` returns.
+      this.others.clear();
+      this.departed.clear();
       const { peers } = await signaling.request<{ peers?: string[] }>("join", { token: grant.token });
+      for (const id of peers ?? []) if (id !== this.o.agentId && !this.departed.has(id)) this.others.add(id);
       await signaling.request("audioBridge");
       if (this.over) return signaling.close();
       this.bridged = true;
-      this.others.clear();
-      for (const id of peers ?? []) if (id !== this.o.agentId) this.others.add(id);
       if (this.others.size) this.seen(NO_MICROPHONE_MS);
       // The last person may have left while the connection was down.
       if (this.present) this.after(ALONE_MS, () => void this.leaveIfAlone());
@@ -199,9 +203,11 @@ export class CallLink {
       this.drop(Number(d["stream"]));
     } else if (t === "peerJoined" && userId !== this.o.agentId) {
       this.others.add(userId);
+      this.departed.delete(userId);
       this.seen(NO_MICROPHONE_MS);
     } else if (t === "peerLeft") {
       this.others.delete(userId);
+      this.departed.add(userId);
       this.after(ALONE_MS, () => void this.leaveIfAlone());
     }
   }
