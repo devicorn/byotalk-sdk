@@ -9,6 +9,7 @@ const none: AgentSettings = {
   speed: null, replyLength: null, interruptions: null, pauseMs: null,
 } as unknown as AgentSettings;
 const ana: AgentUser = { id: "ana", name: "Ana", metadata: {} };
+const tom: AgentUser = { id: "tom", name: "Tom", metadata: {} };
 
 /** A call: 20 ms steps, a line that plays what it gets, a microphone, scripted providers. */
 class Call {
@@ -22,6 +23,8 @@ class Call {
   answer: (r: ThinkRequest) => AsyncIterable<string> = async function* () { yield "Sure, I can do that."; };
   ttsFails = false;
   settings = { ...none, greeting: "Hello there." } as AgentSettings;
+  /** Every microphone in the call. All but the one that `run` is called with are quiet. */
+  private readonly others = new Map<string, AgentUser>();
   private ts = 0;
   readonly session: VoiceSession;
 
@@ -47,19 +50,21 @@ class Call {
 
   /** `loud` is what the microphone picks up. */
   async run(ms: number, loud = false, stream = "s1", user = ana): Promise<void> {
+    this.others.set(stream, user);
     for (let t = 0; t < ms; t += 20) {
       const f = new Int16Array(FRAME_SAMPLES);
       for (let i = 0; i < f.length; i++) f[i] = loud ? 6000 * Math.sin((2 * Math.PI * 200 * (this.ts + i)) / CALL_RATE) : (i % 7) - 3;
       this.session.hear(stream, user, f, this.ts);
+      for (const [id, u] of this.others) if (id !== stream) this.session.hear(id, u, f.map((_, i) => (i % 7) - 3), this.ts);
       this.ts += FRAME_SAMPLES;
       await vi.advanceTimersByTimeAsync(20);
       if (this.queue.shift()) this.playedFrames++;
     }
   }
 
-  async say(text: string, ms = 800): Promise<void> {
+  async say(text: string, ms = 800, user = ana): Promise<void> {
     this.heardNow = text;
-    await this.run(ms, true);
+    await this.run(ms, true, user === ana ? "s1" : user.id, user);
   }
 
   async begin(): Promise<void> {
@@ -250,6 +255,35 @@ describe("voice session", () => {
     await c.run(1500);
     expect(c.thinks).toHaveLength(1);
     expect(c.thinks[0]!.messages.map((m) => m.content)).toEqual(["Ana: What do you think, Tom?", "Ana: Maya, what is the price?"]);
+    c.session.stop();
+  });
+
+  it("answers every person in a group as that person", async () => {
+    const c = new Call({ group: true, settings: { interruptions: "off" } as never });
+    await c.begin();
+    await c.run(1500);
+    await c.say("Maya, what is the price?");
+    await c.run(1000);
+    expect(c.thinks).toHaveLength(1);
+    await c.say("Maya, cancel my order.", 800, tom);
+    await c.run(6000);
+    expect(c.thinks.map((t) => [t.user.id, t.asker])).toEqual([["ana", "Ana"], ["tom", "Tom"]]);
+    expect(c.thinks[1]!.messages.at(-1)!.content).toBe("Tom: Maya, cancel my order.");
+    expect(c.thinks[1]!.messages.at(-2)!.role).toBe("assistant");
+    c.session.stop();
+  });
+
+  it("does not change whom it answers when somebody else talks", async () => {
+    const c = new Call({ group: true });
+    c.answer = async function* () { await new Promise((r) => setTimeout(r, 4000)); yield "It is ten."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Maya, what is the price?");
+    await c.run(1000);
+    await c.say("I think it is too much.", 800, tom);
+    await c.run(6000);
+    expect(c.thinks.map((t) => t.user.id)).toEqual(["ana"]);
+    expect(c.lines.at(-1)).toBe("assistant: It is ten.");
     c.session.stop();
   });
 

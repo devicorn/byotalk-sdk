@@ -51,6 +51,6 @@ describe("waiting for the model", () => {
     expect(await answer("chat", 20, 600)).toEqual({ result: "llm_failed", pieces: [], runs: 2 });
   });
   it("does not leave a caller in silence while the model thinks", async () => {
-    expect(await answer("voice", 5, 40)).toEqual({ result: "llm_failed", pieces: [], runs: 2 });
+    expect(await answer("voice", 5, 40)).toEqual({ result: "llm_failed", pieces: [], runs: 1 });
   });
 });

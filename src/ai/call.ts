@@ -22,6 +22,7 @@ export interface CallLinkOptions {
   settings: () => Promise<AgentSettings>;
   think: (r: ThinkRequest) => AsyncIterable<string>;
   user: (id: string) => Promise<AgentUser>;
+  isAgent: (id: string) => Promise<boolean>;
   /** Asks the API for a new token for the media server. */
   join: () => Promise<MediaGrant>;
   leave: () => Promise<unknown>;
@@ -33,6 +34,8 @@ const REJOIN_MS = 30_000;
 const SETTLE_MS = 300;
 const NO_MICROPHONE_MS = 2_500;
 const NOBODY_MS = 45_000;
+/** After the last person left: somebody whose app restarts may come back. */
+const ALONE_MS = 5_000;
 const CLOSED_ENDED = 4000;
 const VERSION = 1;
 
@@ -46,6 +49,8 @@ export class CallLink {
   private readonly streams = new Map<number, { key: string; user: AgentUser; decoder: OpusDecoder }>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private connection = 0;
+  /** Everybody else in the call. */
+  private readonly others = new Set<string>();
   private present = false;
   private opened = false;
   private greet = false;
@@ -90,7 +95,7 @@ export class CallLink {
       await this.session.open();
       this.opened = true;
       if (this.greet) this.session.start(this.o.caller);
-      this.after(NOBODY_MS, () => !this.present && void this.hangUp());
+      this.after(NOBODY_MS, () => void this.leaveIfAlone());
     } catch (e) {
       if (this.over) return; // the caller hung up meanwhile
       await this.hangUp();
@@ -134,7 +139,11 @@ export class CallLink {
       await signaling.request("audioBridge");
       if (this.over) return signaling.close();
       this.bridged = true;
-      if (peers?.some((id) => id !== this.o.agentId)) this.seen(NO_MICROPHONE_MS);
+      this.others.clear();
+      for (const id of peers ?? []) if (id !== this.o.agentId) this.others.add(id);
+      if (this.others.size) this.seen(NO_MICROPHONE_MS);
+      // The last person may have left while the connection was down.
+      if (this.present) this.after(ALONE_MS, () => void this.leaveIfAlone());
     } catch (e) {
       if (mine === this.connection) this.disconnect();
       throw e;
@@ -189,8 +198,19 @@ export class CallLink {
     } else if (t === "audioStreamClosed") {
       this.drop(Number(d["stream"]));
     } else if (t === "peerJoined" && userId !== this.o.agentId) {
+      this.others.add(userId);
       this.seen(NO_MICROPHONE_MS);
+    } else if (t === "peerLeft") {
+      this.others.delete(userId);
+      this.after(ALONE_MS, () => void this.leaveIfAlone());
     }
+  }
+
+  /** A group call goes on as long as somebody is in it. AI agents do not count, or two of them would never leave. */
+  private async leaveIfAlone(): Promise<void> {
+    if (!this.bridged) return; // checked again after the reconnect
+    const agents = await Promise.all([...this.others].map((id) => this.o.isAgent(id).catch(() => false)));
+    if (!this.over && agents.length === this.others.size && agents.every(Boolean)) await this.hangUp();
   }
 
   private onAudio(data: Uint8Array): void {

@@ -1,17 +1,11 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-- **AI agents: `byotalk/ai` with `createByotalkAgent()`.** A backend agent that answers chats and calls as a normal user. `llm` takes a LangChain model, a LangGraph graph, a Vercel AI SDK model, any OpenAI-compatible endpoint or a function; `stt` and `tts` take Vercel AI SDK models, OpenAI-compatible endpoints or functions. Dashboard rules and settings have priority over code. Needs a ByoTalk server with AI mode.
-- New dependency `@evan/opus` (WebAssembly), used only by `byotalk/ai`. The browser bundles do not include it.
-
 ## 0.4.0
 
 ### Added
 
 - `byotalk/ai`: `createByotalkAgent` turns a user into an AI agent that answers chats and calls from your backend. `llm`, `stt` and `tts` take any provider or framework; your AI keys stay in your process. Needs Node.js 22 and a ByoTalk server with AI agents. See `/docs/ai` on the ByoTalk site and `examples/ai-support`.
+- New dependency `@evan/opus` (WebAssembly), used only by `byotalk/ai`. The browser bundles do not include it.
 - `chat.unread`: one source of truth for unread counts. `get()`, `subscribe(cb)` and `watch(cb)` give `{ total, totalUnmuted, conversations, byConversation, latest, capped, stale }`. Counts are capped at 99, never count your own messages, ignore replays and late receipts (every input is guarded by `seq`), and follow mute. The first `watch` runs one baseline sync; after a reconnect a watched badge is confirmed again.
 - `conversation.on("unread")` and `ChatOptions.unread = { preview: "full" | "sender" | "none", persistPreview }`. The default preview is `sender` (no message text).
 - Counts are cached in persistence as a display cache only (`stale` until the server confirms).

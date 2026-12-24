@@ -138,6 +138,38 @@ describe("chat", () => {
     await until(async () => (await said(cid, userId)).length === 1);
   });
 
+  it("answers each person in a group as that person", async () => {
+    const seen: { user: string; last: string; all: string }[] = [];
+    const { a, userId, errors } = await agent({
+      llm: async (r) => {
+        seen.push({ user: r.user.id, last: last(r), all: r.messages.map((m) => m.content).join("|") });
+        await wait(700);
+        return `For ${r.user.id}`;
+      },
+    });
+    await a.start();
+    const [ana, tom] = [await person(), await person()];
+    const cid = (await server.conversations.create({ type: "group", name: "Team", members: [ana.user, tom.user, userId] })).id as string;
+    const [byAna, byTom] = [await ana.chat.conversations.get(cid), await tom.chat.conversations.get(cid)];
+    await byAna.send({ text: "@Mia refund my order" });
+    await byTom.send({ text: "@Mia what is my balance?" });
+    await until(async () => (await said(cid, userId)).length === 2);
+    expect(await said(cid, userId)).toEqual([`For ${ana.user}`, `For ${tom.user}`]);
+    expect(seen.map((s) => s.user)).toEqual([ana.user, tom.user]);
+    expect(seen[0]!.last).toContain("refund my order");
+    expect(seen[0]!.all).not.toContain("balance");
+    expect(seen[1]!.last).toContain("what is my balance?");
+
+    // Somebody else talks while the agent works for Ana: the answer stays Ana's, and the remark needs no answer.
+    await byAna.send({ text: "@Mia and my address?" });
+    await until(() => seen.length === 3);
+    await byTom.send({ text: "yes, do it" });
+    await until(async () => (await said(cid, userId)).length === 3);
+    await wait(1_500);
+    expect(seen.map((s) => s.user)).toEqual([ana.user, tom.user, ana.user]);
+    expect(errors).toEqual([]);
+  });
+
   it("answers messages that arrived while it was offline", async () => {
     const { a, userId } = await agent({ llm: (r) => `Late: ${last(r)}` });
     await server.users.upsert({ id: userId, name: "Mia" });
@@ -165,6 +197,22 @@ describe("chat", () => {
     expect(await said(cid, userId)).toEqual(["Hook: ping"]);
     await expect(a.handleWebhook(body.replace("ping", "pong"), headers)).rejects.toThrow();
     expect(sent.text).toBe("ping");
+    expect(errors).toEqual([]);
+  });
+
+  it("answers everybody in a group from one webhook", async () => {
+    const { a, userId, errors } = await agent({ llm: (r) => `For ${r.user.id}` });
+    await server.users.upsert({ id: userId, name: "Mia" });
+    const [ana, tom] = [await person(), await person()];
+    const cid = (await server.conversations.create({ type: "group", name: "Team", members: [ana.user, tom.user, userId] })).id as string;
+    await (await ana.chat.conversations.get(cid)).send({ text: "@Mia one" });
+    await (await tom.chat.conversations.get(cid)).send({ text: "@Mia two" });
+    const message = await until(async () => (await server.messages.list(cid)).data.find((m: { text: string }) => m.text === "@Mia two"));
+    const body = JSON.stringify({ id: "evt_2", type: "message.created", env, createdAt: new Date().toISOString(), data: { conversationId: cid, seq: message.seq, message } });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const signature = "v1," + createHmac("sha256", Buffer.from(WHSEC.slice(6), "base64")).update(`msg_2.${ts}.${body}`).digest("base64");
+    await a.handleWebhook(body, { "webhook-id": "msg_2", "webhook-timestamp": ts, "webhook-signature": signature });
+    expect(await said(cid, userId)).toEqual([`For ${ana.user}`, `For ${tom.user}`]);
     expect(errors).toEqual([]);
   });
 
@@ -230,9 +278,9 @@ const buzz = (ms: number, rate: number, hz: number) =>
   });
 
 /** A person on the phone who uses the audio bridge in place of a browser. */
-async function phone(user: string, cid: string) {
+async function phone(user: string, cid: string, join?: CallInfo) {
   const { chat } = await person(user);
-  const { call } = await chat.rest.request<{ call: CallInfo }>("POST", "/v1/calls", { body: { conversationId: cid, kind: "audio" } });
+  const call = join ?? (await chat.rest.request<{ call: CallInfo }>("POST", "/v1/calls", { body: { conversationId: cid, kind: "audio" } })).call;
   const { media } = await chat.rest.request<{ media: MediaGrant }>("POST", `/v1/calls/${call.id}/join`);
   const opus = await loadOpus();
   const encoder = opus.encoder();
@@ -276,6 +324,130 @@ async function phone(user: string, cid: string) {
   };
 }
 const status = async (id: string) => (await server.request<{ call?: CallInfo } & CallInfo>("GET", `/v1/calls/${id}`)) as CallInfo & { call?: CallInfo };
+
+/** Runs `fn` with the agent's requests to the server going through `change`. */
+async function through(change: (path: string, send: () => Promise<unknown>) => Promise<unknown>, fn: () => Promise<void>) {
+  const original = server.request.bind(server) as (...args: unknown[]) => Promise<unknown>;
+  (server as { request: unknown }).request = (...args: unknown[]) => change(String(args[1]), () => original(...args));
+  try {
+    await fn();
+  } finally {
+    (server as { request: unknown }).request = original;
+  }
+}
+
+describe("chat, when something goes wrong", () => {
+  const lookup = (execute: () => unknown, timeoutMs?: number) => [{ name: "lookup", description: "Looks something up", execute, ...(timeoutMs && { timeoutMs }) }];
+  /** Answers with the result of the tool. */
+  const useTool = async (r: LLMRequest) => `Result: ${JSON.stringify(await r.tools[0]!.execute({}, r.toolContext))}`;
+
+  it("runs a tool once with two processes", async () => {
+    let runs = 0;
+    const o = { llm: useTool, tools: lookup(async () => (runs++, await wait(1_500), "done")) };
+    const one = await agent(o);
+    const two = await agent({ ...o, userId: one.userId });
+    await Promise.all([one.a.start(), two.a.start()]);
+    const { chat, user } = await person();
+    const cid = await direct(user, one.userId);
+    const conv = await chat.conversations.get(cid);
+    await conv.send({ text: "refund me" });
+    await until(() => runs === 1);
+    await until(async () => (await said(cid, one.userId)).length);
+    await wait(1_500);
+    expect(runs).toBe(1);
+    expect(await said(cid, one.userId)).toHaveLength(1);
+  });
+
+  it("hands an unfinished answer to the next process when it is stopped", async () => {
+    let started = 0;
+    const one = await agent({ llm: async (r) => (started++, await new Promise((done) => r.signal.addEventListener("abort", done)), "never") });
+    await one.a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, one.userId);
+    await (await chat.conversations.get(cid)).send({ text: "where is my order?" });
+    await until(() => started);
+    await one.a.stop({ graceMs: 100 });
+    const two = await agent({ userId: one.userId, llm: (r) => `Second: ${last(r)}` });
+    await two.a.start();
+    await until(async () => (await said(cid, one.userId)).length, 8_000);
+    expect(await said(cid, one.userId)).toEqual(["Second: where is my order?"]);
+  });
+
+  it("does not wait forever for a tool", async () => {
+    const { a, userId } = await agent({ llm: async (r) => (await useTool(r).catch(() => "")) || "I could not look it up.", tools: lookup(() => new Promise(() => {}), 1_000) });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    await (await chat.conversations.get(cid)).send({ text: "look it up" });
+    await until(async () => (await said(cid, userId)).length, 8_000);
+    expect(await said(cid, userId)).toHaveLength(1);
+  });
+
+  it("says nothing more in a group it was removed from", async () => {
+    let started = 0;
+    const { a, userId } = await agent({ llm: async () => (started++, await wait(1_500), "too late") });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = (await server.conversations.create({ type: "group", name: "Team", members: [user, userId] })).id as string;
+    await (await chat.conversations.get(cid)).send({ text: "@Mia hello" });
+    await until(() => started);
+    await server.request("DELETE", `/v1/conversations/${cid}/members/${userId}`);
+    await wait(3_000);
+    expect(await said(cid, userId)).toEqual([]);
+  });
+
+  it("does not answer a message that was deleted while it was writing", async () => {
+    let started = 0;
+    const { a, userId } = await agent({ llm: async () => (started++, await wait(1_500), "about the deleted message") });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    await (await chat.conversations.get(cid)).send({ text: "oops, wrong chat" });
+    const m = await until(async () => (await server.messages.list(cid)).data[0]);
+    await until(() => started);
+    await server.request("DELETE", `/v1/messages/${m.id}`);
+    await wait(3_000);
+    expect(await said(cid, userId)).toEqual([]);
+  });
+
+  it("sends its answer again when the server did not take it", async () => {
+    const { a, userId } = await agent({ llm: () => "Here you are" });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    const conv = await chat.conversations.get(cid);
+    let refused = 0;
+    await through(
+      (path, send) => (path.endsWith(`/${cid}/messages`) && refused++ === 0 ? Promise.reject(Object.assign(new Error("Unavailable"), { status: 503 })) : send()),
+      async () => {
+        await conv.send({ text: "hi" });
+        await wait(5_000);
+      },
+    );
+    expect(refused).toBeGreaterThan(1);
+    expect(await said(cid, userId)).toEqual(["Here you are"]);
+  });
+
+  it("does not answer what was written while a person had taken over", async () => {
+    const { a, userId } = await agent({ llm: (r) => `Re: ${last(r)}` });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    const conv = await chat.conversations.get(cid);
+    await a.pause(cid);
+    await conv.send({ text: "for the person" });
+    await wait(500);
+    await a.resume(cid);
+    await a.stop({ graceMs: 0 });
+    const next = await agent({ userId, llm: (r) => `Re: ${last(r)}` });
+    await next.a.start(); // catches up
+    await wait(2_000);
+    expect(await said(cid, userId)).toEqual([]);
+    await conv.send({ text: "for the agent" });
+    await until(async () => (await said(cid, userId)).length);
+    expect((await said(cid, userId)).join()).toContain("for the agent");
+  });
+});
 
 describe("calls", () => {
   /** Speaks 60 ms per character. */
@@ -343,6 +515,102 @@ describe("calls", () => {
     await until(p.closed, 8_000, "the end of the call");
     await p.hangUp();
     expect([...one.errors, ...two.errors]).toEqual([]);
+  });
+
+  const voice = { llm: () => "Hi", stt: () => "hello", tts, settings: { greeting: "Hello, this is Mia, how can I help you?" } };
+  const state = async (id: string) => {
+    const r = await status(id);
+    return (r.call ?? r).status;
+  };
+
+  it("talks to several callers at once, up to maxConcurrent; the next one waits for a free place", async () => {
+    const { a, userId, errors } = await agent({ ...voice, calls: { maxConcurrent: 2 } });
+    let open = 0;
+    let most = 0;
+    a.on("call_started", () => (most = Math.max(most, ++open)));
+    a.on("call_ended", () => open--);
+    await a.start();
+    const people = await Promise.all([1, 2, 3].map(() => person()));
+    const phones = await Promise.all(people.map(async ({ user }) => phone(user, await direct(user, userId))));
+    try {
+      await until(() => open === 2, 8_000, "two calls");
+      await wait(2_500);
+      const states = await Promise.all(phones.map((p) => state(p.call.id)));
+      expect([...states].sort()).toEqual(["active", "active", "ringing"]);
+      await phones[states.indexOf("active")]!.hangUp();
+      await until(async () => (await state(phones[states.indexOf("ringing")]!.call.id)) === "active", 10_000, "the third call");
+      expect(most).toBe(2);
+      expect(errors).toEqual([]);
+    } finally {
+      await Promise.all(phones.map((p) => p.hangUp()));
+    }
+  });
+
+  it("leaves a group call when every person has left", async () => {
+    const { a, userId } = await agent({ ...voice, calls: { groups: true } });
+    let ended = 0;
+    a.on("call_ended", () => ended++);
+    await a.start();
+    const one = (await person()).user;
+    const two = (await person()).user;
+    const cid = (await server.conversations.create({ type: "group", name: "Team", members: [one, two, userId] })).id as string;
+    const p1 = await phone(one, cid);
+    const p2 = await phone(two, cid, p1.call);
+    await until(async () => (await status(p1.call.id).then((r) => r.call ?? r)).participants.every((x) => x.state === "joined"), 8_000, "three people in the call");
+    await p1.hangUp();
+    await wait(6_000);
+    expect(ended).toBe(0); // one person is still there
+    await p2.hangUp();
+    await until(async () => (await state(p1.call.id)) === "ended", 10_000, "the end of the call");
+    await until(() => ended === 1);
+  });
+
+  it("leaves a call to the next process when it is stopped while answering", async () => {
+    const one = await agent(voice);
+    await one.a.start();
+    const { user } = await person();
+    const cid = await direct(user, one.userId);
+    let p!: Awaited<ReturnType<typeof phone>>;
+    let claiming = false;
+    await through(
+      async (path, send) => {
+        if (path.endsWith("/claim")) {
+          claiming = true;
+          await wait(800);
+        }
+        return send();
+      },
+      async () => {
+        p = await phone(user, cid);
+        await until(() => claiming, 5_000, "the claim");
+        await one.a.stop({ graceMs: 200 });
+      },
+    );
+    try {
+      const two = await agent({ ...voice, userId: one.userId });
+      await two.a.start();
+      await until(p.talking, 25_000, "the greeting of the second process");
+      expect(await state(p.call.id)).toBe("active");
+    } finally {
+      await p.hangUp();
+    }
+  }, 45_000);
+
+  it("tries again when the server is too busy to answer a call", async () => {
+    const { a, userId } = await agent(voice);
+    await a.start();
+    const { user } = await person();
+    const cid = await direct(user, userId);
+    let refused = 0;
+    await through(
+      (path, send) => (path.endsWith("/claim") && refused++ < 2 ? Promise.reject(Object.assign(new Error("Too many requests"), { status: 429, code: "rate_limited" })) : send()),
+      async () => {
+        const p = await phone(user, cid);
+        await until(p.talking, 10_000, "the greeting");
+        await p.hangUp();
+      },
+    );
+    expect(refused).toBeGreaterThan(2);
   });
 
   it("declines calls when it has no voice", async () => {

@@ -1,7 +1,8 @@
 // The conversation of one call (docs/20-AI.md §4.4): whose turn it is, what is said, and what was heard.
 // Knows nothing about sockets or codecs: `Line` carries 20 ms frames of 48 kHz samples.
 import { CALL_RATE, dbfs, encodeWav, fade, FRAME_MS, FRAME_SAMPLES, Framer, Leveller, Resampler, rms, STT_RATE, toInt16 } from "./audio.js";
-import { guard, within } from "./flow.js";
+import { guard, TimeoutError, within } from "./flow.js";
+import { Speakers } from "./mind.js";
 import { isBackchannel, SentenceChunker, speakable } from "./text.js";
 import { Ear, energyDetector, type VoiceDetector } from "./turns.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentUser, type SpeechToText, type TextToSpeech } from "./types.js";
@@ -27,6 +28,8 @@ export interface ThinkRequest {
   user: AgentUser;
   signal: AbortSignal;
   endCall: () => void;
+  /** In a group: the name in front of what `user` said. */
+  asker?: string;
 }
 
 export interface VoiceOptions {
@@ -66,6 +69,9 @@ interface Segment {
 
 /** One reply: its sentences, their sound, and how far it was played. */
 class Reply {
+  /** Who is answered: tools and context act for this person, whoever speaks meanwhile. */
+  constructor(readonly user: AgentUser | null) {}
+
   readonly controller = new AbortController();
   readonly segments: Segment[] = [];
   /** No more sentences will come. */
@@ -167,8 +173,9 @@ export class VoiceSession {
   private timer: ReturnType<typeof setInterval> | null = null;
   private work: Promise<void> = Promise.resolve();
   private busy = 0;
-  /** Said while the agent could not be interrupted. */
-  private queued = false;
+  /** People who spoke while the agent could not be interrupted, and what they said. Each gets an answer. */
+  private readonly queued = new Map<string, { user: AgentUser; turns: AgentMessage[] }>();
+  private readonly speakers = new Speakers();
   private failures = 0;
   private checkIns = 0;
   private quietSince = 0;
@@ -308,8 +315,13 @@ export class VoiceSession {
       this.lastUser = e.user;
     }
     if (r?.audible && this.settings.interruptions === "off") {
-      if (said) this.said(said, false, e.user);
-      this.queued ||= said !== "";
+      if (said) this.queue(e.user, this.said(said, false, e.user));
+      return this.release();
+    }
+    // Somebody else talks before the answer to the first person is heard: that answer still comes.
+    if (said && r && this.o.group && !r.audible && r.user && r.user.id !== e.user.id) {
+      const turn = this.said(said, false, e.user);
+      if (this.named(said)) this.queue(e.user, turn);
       return this.release();
     }
     const named = !this.o.group || this.named(said) || r !== null || performance.now() - this.lastReplyAt < FOLLOW_UP_MS;
@@ -320,7 +332,7 @@ export class VoiceSession {
     }
     if (said) {
       this.said(said, false, e.user);
-      if (named) this.respond({});
+      if (named) this.respond({ user: e.user });
     } else if (!this.o.group) {
       // Transcribing failed: ask again instead of staying silent.
       this.failures++;
@@ -394,7 +406,17 @@ export class VoiceSession {
     this.said(r.text(), false);
     if (!r.failed) this.failures = 0;
     if (r.endCall || this.failures >= MAX_FAILURES) return this.o.line.hangUp();
-    if (this.queued) this.respond({});
+    const [waiting] = this.queued.values();
+    if (!waiting) return;
+    // The model must see the question after the reply that was spoken meanwhile.
+    for (const t of waiting.turns) this.history.push(...this.history.splice(this.history.indexOf(t), 1));
+    this.respond({ user: waiting.user });
+  }
+
+  private queue(user: AgentUser, turn: AgentMessage): void {
+    const waiting = this.queued.get(user.id);
+    if (waiting) waiting.turns.push(turn);
+    else this.queued.set(user.id, { user, turns: [turn] });
   }
 
   private checkIn(): void {
@@ -410,9 +432,11 @@ export class VoiceSession {
   // ---------------------------------------------------------------- answering
 
   /** `say` speaks a fixed text. `instead` replaces the fallback text if the model fails. */
-  private respond(how: { say?: string; instead?: string; endCall?: boolean; failed?: boolean }): void {
-    this.queued = false;
-    const r = new Reply();
+  private respond(how: { say?: string; instead?: string; endCall?: boolean; failed?: boolean; user?: AgentUser }): void {
+    const user = how.user ?? (how.say === undefined ? this.lastUser : null);
+    // One person's answer covers everything they said.
+    if (user) this.queued.delete(user.id);
+    const r = new Reply(user);
     r.endCall = how.endCall ?? false;
     r.failed = how.failed ?? false;
     this.reply = r;
@@ -453,7 +477,7 @@ export class VoiceSession {
       if (how.say !== undefined) {
         for (const s of chunker.push(how.say)) add(s);
       } else {
-        const req = { messages: this.history.slice(-HISTORY_LIMIT), user: this.lastUser!, signal: r.signal, endCall: () => void (r.endCall = true) };
+        const req = { messages: this.history.slice(-HISTORY_LIMIT), user: r.user!, asker: this.o.group ? this.speakers.label(r.user!) : undefined, signal: r.signal, endCall: () => void (r.endCall = true) };
         for await (const piece of this.o.think(req)) for (const s of chunker.push(piece)) add(s);
       }
       for (const s of chunker.flush()) add(s);
@@ -521,7 +545,7 @@ export class VoiceSession {
         yield resampler.flush();
         return;
       } catch (err) {
-        if (signal.aborted || any || attempt) throw err;
+        if (signal.aborted || any || attempt || err instanceof TimeoutError) throw err;
       }
     }
   }
@@ -546,11 +570,12 @@ export class VoiceSession {
     this.history.push({ id: `note-${++this.n}`, role: "user", content });
   }
 
-  private said(text: string, interrupted: boolean, user?: AgentUser): void {
-    if (!text) return;
+  private said(text: string, interrupted: boolean, user?: AgentUser): AgentMessage {
     const mark = interrupted ? { interrupted } : {};
-    this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark });
-    const content = user && this.o.group ? `${user.name ?? user.id}: ${text}` : text;
-    this.history.push({ id: `turn-${++this.n}`, role: user ? "user" : "assistant", content, ...mark });
+    if (text) this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark });
+    const content = user && this.o.group ? this.speakers.line(user, text) : text;
+    const turn: AgentMessage = { id: `turn-${++this.n}`, role: user ? "user" : "assistant", content, ...mark };
+    if (text) this.history.push(turn);
+    return turn;
   }
 }

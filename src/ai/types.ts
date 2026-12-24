@@ -42,6 +42,8 @@ export interface AgentTool {
   description: string;
   /** JSON Schema of the arguments (an object schema). Omit for a tool without arguments. */
   parameters?: Record<string, unknown>;
+  /** The model gets an error when the tool takes longer, and `ctx.signal` aborts. Default 120,000 in chat, 30,000 in calls. */
+  timeoutMs?: number;
   // Arguments come from a model: validate what matters.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   execute: (args: any, ctx: ToolContext) => unknown;

@@ -1,7 +1,7 @@
 // What the agent knows and how it answers: settings, context and the model, for chat and calls alike.
 import type { ChatServer } from "../server/index.js";
 import { alternate } from "./brain.js";
-import { guard, within } from "./flow.js";
+import { guard, TimeoutError, within } from "./flow.js";
 import { buildSystem } from "./prompt.js";
 import { withoutThinking } from "./text.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentTool, type AgentUser, type Brain, type MaybePromise, type ToolContext, type TurnInfo } from "./types.js";
@@ -18,6 +18,13 @@ const MAX_USERS = 1_000;
 const TEXT_TIMEOUT_MS = { chat: 180_000, voice: 15_000 } as const;
 /** Longest wait for any sign of life from the model: text, thinking or a tool step. */
 const IDLE_TIMEOUT_MS = 45_000;
+
+const TOOL_TIMEOUT_MS = { chat: 120_000, voice: 30_000 } as const;
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+const INTERRUPTED =
+  "An earlier attempt to answer this message was interrupted after it had started tools. They may or may not have taken effect. " +
+  "Nothing was run now. Tell the user that you could not confirm whether their request went through.";
 
 const DEFAULTS: AgentSettings = {
   chatEnabled: true,
@@ -55,15 +62,40 @@ export function cleanName(name: string | null | undefined, fallback: string): st
   return s || fallback;
 }
 
+/**
+ * How the model tells the people of a group apart. A second person with the same name gets their id behind it, and
+ * further lines of a message are indented: otherwise one person could write lines that look like another person's.
+ */
+export class Speakers {
+  private readonly labels = new Map<string, string>();
+
+  label(user: Pick<AgentUser, "id" | "name">): string {
+    let label = this.labels.get(user.id);
+    if (label === undefined) {
+      const name = cleanName(user.name, user.id).replace(/[:：]/g, " ");
+      const taken = new Set([...this.labels.values()].map((l) => l.toLowerCase()));
+      label = [name, `${name} (${user.id})`].find((l) => !taken.has(l.toLowerCase())) ?? user.id;
+      this.labels.set(user.id, label);
+    }
+    return label;
+  }
+
+  line(user: Pick<AgentUser, "id" | "name">, text: string): string {
+    return `${this.label(user)}: ${text.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/g, "\n  ")}`;
+  }
+}
+
 export interface ReplyRequest {
   info: TurnInfo;
   group: boolean;
+  /** In a group: the name in front of the messages of `info.user`, whose request this is. */
+  asker?: string;
   messages: AgentMessage[];
   signal: AbortSignal;
   pause: () => Promise<void>;
   endCall?: () => void;
-  /** A tool was started, so the answer must not be computed again. */
-  onTool?: () => void;
+  /** Called before every tool. False: an earlier attempt at this answer already ran tools, so none may run now. */
+  onTool?: () => Promise<boolean>;
 }
 
 export interface MindOptions {
@@ -95,8 +127,9 @@ export class Mind {
     return !this.o.brain.tools;
   }
 
-  async settings(): Promise<AgentSettings> {
-    if (!this.portal || performance.now() - this.portalAt > SETTINGS_TTL_MS) {
+  /** `fresh`: do not rely on settings that were loaded a moment ago. */
+  async settings(fresh = false): Promise<AgentSettings> {
+    if (fresh || !this.portal || performance.now() - this.portalAt > SETTINGS_TTL_MS) {
       this.loading ??= this.o.server
         .request<{ settings: Partial<AgentSettings> }>("GET", `/v1/ai/agents/${encodeURIComponent(this.o.agentId)}`)
         .then((r) => {
@@ -105,7 +138,7 @@ export class Mind {
         })
         .finally(() => (this.loading = null));
       // With older settings at hand, a slow or failing API must not stop the conversation.
-      if (this.portal) await within(this.loading, { ms: 1_000 }).catch(() => {});
+      if (this.portal) await within(this.loading, { ms: fresh ? 5_000 : 1_000 }).catch(() => {});
       else await this.loading;
     }
     const s = mergeSettings(this.o.settings, this.portal ?? {});
@@ -148,7 +181,7 @@ export class Mind {
   async *reply(r: ReplyRequest): AsyncGenerator<string> {
     const { info, signal } = r;
     const [settings, userContext] = await within(Promise.all([this.settings(), this.context(info)]), { signal, ms: CONTEXT_TIMEOUT_MS * 2 });
-    const system = buildSystem({ channel: info.channel, name: this.o.name(), group: r.group, settings, context: this.o.instructions, userContext });
+    const system = buildSystem({ channel: info.channel, name: this.o.name(), group: r.group, asker: r.asker, settings, context: this.o.instructions, userContext });
     const messages = alternate(r.messages);
     let running = 0;
     let usedTool = false;
@@ -174,12 +207,17 @@ export class Mind {
       execute: async (args, ctx) => {
         running++;
         usedTool = true;
-        r.onTool?.();
         try {
-          return await t.execute(args, ctx);
+          if (r.onTool && !(await r.onTool())) {
+            this.o.onError(new AgentError("internal", `An answer was interrupted after it had started tools, so "${t.name}" was not run again`));
+            return { error: INTERRUPTED };
+          }
+          ctx.signal.throwIfAborted();
+          return await this.runTool(t, args, ctx);
         } catch (e) {
+          if (ctx.signal.aborted) throw e;
           this.o.onError(new AgentError("internal", `The tool "${t.name}" failed`, { cause: e }));
-          return { error: "The tool failed." };
+          return { error: e instanceof TimeoutError ? "The tool did not answer in time. It may still take effect, so do not say that it failed or succeeded." : "The tool failed." };
         } finally {
           running--;
         }
@@ -202,9 +240,25 @@ export class Mind {
       } catch (e) {
         if (signal.aborted) throw e;
         const err = e instanceof AgentError ? e : new AgentError("llm_failed", "The model failed", { cause: e });
+        // A caller already waited the whole time limit: the spoken fallback now is better than as much silence again.
+        if (info.channel === "voice" && e instanceof TimeoutError) throw err;
         // Tools act on the world: never run them twice for one message.
         if (any || usedTool || this.ownTools || attempt > 0 || err.code !== "llm_failed") throw err;
       }
+    }
+  }
+
+  private async runTool(t: AgentTool, args: unknown, ctx: ToolContext): Promise<unknown> {
+    const cut = new AbortController();
+    const signal = AbortSignal.any([ctx.signal, cut.signal]);
+    try {
+      return await within(Promise.resolve().then(() => t.execute(args, { ...ctx, signal })), {
+        signal: ctx.signal,
+        ms: Math.min(t.timeoutMs ?? TOOL_TIMEOUT_MS[ctx.channel], MAX_TIMER_MS),
+      });
+    } catch (e) {
+      if (e instanceof TimeoutError) cut.abort(e);
+      throw e;
     }
   }
 

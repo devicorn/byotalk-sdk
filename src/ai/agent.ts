@@ -1,4 +1,5 @@
 // The public API of `byotalk/ai` (docs/20-AI.md §4): one AI user that answers messages and calls.
+import { randomUUID } from "node:crypto";
 import type { CallInfo, MediaGrant } from "../calls/types.js";
 import { AuthManager } from "../core/auth.js";
 import type { ServerMessage } from "../core/conversation.js";
@@ -9,7 +10,7 @@ import { SDK_VERSION } from "../core/version.js";
 import type { ChatServer } from "../server/index.js";
 import { resolveLLM } from "./brain.js";
 import { CallLink } from "./call.js";
-import { ChatEngine, type ChatOptions, PAUSED } from "./chat.js";
+import { ChatEngine, type ChatOptions, PAUSED, retry, transient, wait } from "./chat.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
 import { resolveSTT, resolveTTS } from "./speech.js";
 import type { VoiceDetector } from "./turns.js";
@@ -73,7 +74,11 @@ const API = "https://api.byotalk.com";
 const REALTIME = "wss://rt.byotalk.com";
 const HEARTBEAT_MS = 60_000;
 const CALL_HISTORY = 20;
-const CALL_CLAIM_SECONDS = 600;
+const CALL_CLAIM_SECONDS = 15;
+const CLAIM_POLL_MS = 2_000;
+/** Longer than a call rings. */
+const CLAIM_WAIT_MS = 60_000;
+const RETRY_MS = [500, 1_000, 2_000, 4_000];
 
 export class ByotalkAgent {
   private readonly emitter = new Emitter();
@@ -87,6 +92,15 @@ export class ByotalkAgent {
   private readonly links = new Map<string, CallLink>();
   /** Calls already looked at: every change of a call arrives as a new event. */
   private readonly considered = new Set<string>();
+  /** Calls being answered. Aborted when the call does not ring any more, or the agent stops. */
+  private readonly ringing = new Map<string, AbortController>();
+  private readonly answering = new Set<Promise<void>>();
+  /** Calls that count for `maxConcurrent`, from before the agent joins until they end. */
+  private readonly slots = new Set<string>();
+  private full = false;
+  /** Timers that keep the claims of this process. */
+  private readonly claims = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly owner = randomUUID();
   private name: string;
   private rest: RestClient | null = null;
   private transport: Transport | null = null;
@@ -160,13 +174,13 @@ export class ByotalkAgent {
   /** Stops answering. Chat answers and calls in progress get up to `graceMs` to finish. Then create a new agent to start again. */
   async stop(o: { graceMs?: number } = {}): Promise<void> {
     const graceMs = o.graceMs ?? 10_000;
-    await this.starting?.catch(() => {});
-    const links = [...this.links.values()];
-    this.considered.clear();
     this.stopping = true;
+    // Calls not answered yet go to another process.
+    for (const c of this.ringing.values()) c.abort();
+    await this.starting?.catch(() => {});
     let timer!: ReturnType<typeof setTimeout>;
     const late = new Promise<void>((r) => (timer = setTimeout(r, graceMs)));
-    await Promise.all([this.chat.stop(graceMs), Promise.race([Promise.all(links.map((l) => l.done)), late])]);
+    await Promise.all([this.chat.stop(graceMs), Promise.race([Promise.all(this.answering).then(() => Promise.all([...this.links.values()].map((l) => l.done))), late])]);
     clearTimeout(timer);
     await Promise.all([...this.links.values()].map((l) => l.hangUp()));
     this.disconnect();
@@ -229,7 +243,10 @@ export class ByotalkAgent {
       transport.start();
     });
     this.heartbeat = setInterval(() => {
-      if (transport.isOpen) void this.register().catch((e: unknown) => this.report(new AgentError("internal", "The agent could not report that it is online", { cause: e })));
+      if (!transport.isOpen) return;
+      void this.register().catch((e: unknown) => this.report(new AgentError("internal", "The agent could not report that it is online", { cause: e })));
+      // Picks up what another process left behind when it died.
+      void this.catchUp();
     }, HEARTBEAT_MS);
   }
 
@@ -278,10 +295,10 @@ export class ByotalkAgent {
     try {
       await Promise.all([
         this.chat.catchUp(),
-        this.rest!.request<{ data: CallInfo[] }>("GET", "/v1/calls", { query: { live: "true", limit: 20 } }).then((r) => r.data.forEach((c) => this.onCall(c))),
+        this.liveCalls(),
       ]);
     } catch (e) {
-      this.report(new AgentError("internal", "Messages and calls from before the connection could not be loaded", { cause: e }));
+      this.report(new AgentError("internal", "Missed messages and calls could not be loaded", { cause: e }));
     }
   }
 
@@ -295,41 +312,80 @@ export class ByotalkAgent {
   // ---------------------------------------------------------------- calls
 
   private onCall(call: CallInfo): void {
+    const rings = call.status !== "ended" && call.participants.find((p) => p.userId === this.o.userId)?.state === "ringing";
+    // Over, or answered by another process.
+    if (!rings) this.ringing.get(call.id)?.abort();
     if (call.status === "ended") {
       this.considered.delete(call.id);
       this.links.get(call.id)?.end();
       return;
     }
-    if (this.stopping || this.considered.has(call.id)) return;
-    if (call.participants.find((p) => p.userId === this.o.userId)?.state !== "ringing") return;
+    if (!rings || this.stopping || this.considered.has(call.id)) return;
     this.considered.add(call.id);
-    void this.answer(call).catch((e: unknown) => {
-      this.report(e instanceof AgentError ? e : new AgentError("call_failed", "A call could not be answered", { cause: e }));
-    });
+    const ringing = new AbortController();
+    this.ringing.set(call.id, ringing);
+    const answer = this.answer(call, ringing.signal)
+      .catch((e: unknown) => {
+        this.report(e instanceof AgentError ? e : new AgentError("call_failed", "A call could not be answered", { cause: e }));
+      })
+      .finally(() => {
+        this.ringing.delete(call.id);
+        this.answering.delete(answer);
+      });
+    this.answering.add(answer);
   }
 
-  private async answer(call: CallInfo): Promise<void> {
-    const { server, userId, calls = {} } = this.o;
+  private async answer(call: CallInfo, signal: AbortSignal): Promise<void> {
+    let link: CallLink | null = null;
+    try {
+      link = await this.prepare(call, signal);
+    } catch (e) {
+      if (signal.aborted) return; // nothing left to answer
+      if (transient(e)) this.considered.delete(call.id); // the next look at the live calls tries again
+      throw e;
+    } finally {
+      if (!link) {
+        this.release(call.id);
+        this.free(call.id);
+      }
+    }
+    if (!link) return;
+    try {
+      await link.start();
+    } finally {
+      // Joined: every process sees that the call does not ring any more. The claim runs out by itself.
+      this.stopRenewing(call.id);
+    }
+  }
+
+  /** Decides whether this process answers the call. Null: it does not. */
+  private async prepare(call: CallInfo, signal: AbortSignal): Promise<CallLink | null> {
+    const { userId, calls = {} } = this.o;
     const { stt, tts, mind } = this;
     const rest = this.rest!;
     const callPath = (action: string) => path`/v1/calls/${call.id}/` + action;
-    const [settings, conversation, fromAgent] = await Promise.all([mind.settings(), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]);
+    const [settings, conversation, fromAgent] = await retry(
+      () => Promise.all([mind.settings(), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]),
+      RETRY_MS,
+      signal,
+    );
     const group = conversation.type !== "direct";
     // Handed over to a person, who may be signed in as this user: let it ring.
-    if (conversation.metadata?.[PAUSED] === true) return;
+    if (signal.aborted || conversation.metadata?.[PAUSED] === true) return null;
     if (!stt || !tts || !settings.callsEnabled || fromAgent || (group && !calls.groups)) {
       await rest.request("POST", callPath("decline"), { idempotent: true });
-      return;
+      return null;
     }
-    if (this.links.size >= (calls.maxConcurrent ?? 20)) {
+    if (this.slots.size >= (calls.maxConcurrent ?? 20)) {
       this.considered.delete(call.id);
-      return;
+      this.full = true;
+      return null;
     }
-    const { claimed } = await server.request<{ claimed: boolean }>("POST", `/v1/ai/agents/${encodeURIComponent(userId)}/claim`, { key: `call:${call.id}`, ttlSeconds: CALL_CLAIM_SECONDS });
-    // The call may have ended meanwhile.
-    if (!claimed || !this.considered.has(call.id) || this.stopping) return;
+    this.slots.add(call.id);
+    if (!(await this.claim(call.id, signal))) return null;
 
     const [caller, history] = await Promise.all([mind.user(call.createdBy), this.chat.history(call.conversationId, group, CALL_HISTORY).catch(() => [])]);
+    if (signal.aborted) return null;
     const link: CallLink = new CallLink({
       call,
       WS: this.WS!,
@@ -346,28 +402,77 @@ export class ByotalkAgent {
         mind.reply({
           info: { channel: "voice", agentId: userId, conversationId: call.conversationId, callId: call.id, user: r.user },
           group,
+          asker: r.asker,
           messages: r.messages,
           signal: r.signal,
           pause: () => this.pause(call.conversationId),
           endCall: r.endCall,
         }),
       user: (id) => mind.user(id),
+      isAgent: (id) => this.chat.isAgent(id),
       join: async () => (await rest.request<{ media: MediaGrant }>("POST", callPath("join"), { idempotent: true })).media,
       leave: () => rest.request("POST", callPath("leave"), { idempotent: true }),
       onError: (e) => this.report(e),
     });
-    if (!this.considered.has(call.id)) return;
     this.links.set(call.id, link);
     const about = { callId: call.id, conversationId: call.conversationId, user: caller };
-    let started = false;
     void link.done.then((transcript) => {
       this.links.delete(call.id);
+      this.free(call.id);
       mind.forget(call.id);
-      if (started) this.tell("call_ended", { ...about, transcript });
+      this.tell("call_ended", { ...about, transcript });
     });
     this.tell("call_started", about);
-    started = true;
-    await link.start();
+    return link;
+  }
+
+  /**
+   * Only one process answers a call. The claim is short and renewed until the agent is in the call: when a process
+   * dies or stops before that, another one that waits here takes over while the phone still rings.
+   */
+  private async claim(callId: string, signal: AbortSignal): Promise<boolean> {
+    const until = performance.now() + CLAIM_WAIT_MS;
+    for (let waited = false; ; waited = true) {
+      const { claimed } = await retry(() => this.claimRequest(callId), RETRY_MS, signal);
+      if (claimed) {
+        this.claims.set(callId, setInterval(() => void this.claimRequest(callId).catch(() => {}), (CALL_CLAIM_SECONDS * 1000) / 3));
+        if (signal.aborted) return false;
+        if (!waited) return true;
+        // The news that somebody else answered may not have arrived yet.
+        const now = await retry(() => this.rest!.request<CallInfo>("GET", path`/v1/calls/${callId}`), RETRY_MS, signal);
+        return now.status !== "ended" && now.participants.some((p) => p.userId === this.o.userId && p.state === "ringing");
+      }
+      if (performance.now() > until) return false;
+      await wait(CLAIM_POLL_MS, signal);
+    }
+  }
+
+  private claimRequest(callId: string): Promise<{ claimed: boolean }> {
+    return this.o.server.request("POST", `/v1/ai/agents/${encodeURIComponent(this.o.userId)}/claim`, { key: `call:${callId}`, owner: this.owner, ttlSeconds: CALL_CLAIM_SECONDS });
+  }
+
+  private stopRenewing(callId: string): boolean {
+    clearInterval(this.claims.get(callId));
+    return this.claims.delete(callId);
+  }
+
+  /** Gives an unanswered call to the other processes. */
+  private release(callId: string): void {
+    if (!this.stopRenewing(callId)) return;
+    const { server, userId } = this.o;
+    void server.request("POST", `/v1/ai/agents/${encodeURIComponent(userId)}/release`, { key: `call:${callId}`, owner: this.owner }).catch(() => {});
+  }
+
+  /** Room for one more call: one that was left ringing because of `maxConcurrent` may still ring. */
+  private free(callId: string): void {
+    if (!this.slots.delete(callId) || !this.full || this.stopping) return;
+    this.full = false;
+    void this.liveCalls().catch((e: unknown) => this.report(new AgentError("internal", "Waiting calls could not be loaded", { cause: e })));
+  }
+
+  private async liveCalls(): Promise<void> {
+    const { data } = await this.rest!.request<{ data: CallInfo[] }>("GET", "/v1/calls", { query: { live: "true", limit: 100 } });
+    for (const c of data) this.onCall(c);
   }
 
   // ---------------------------------------------------------------- events
