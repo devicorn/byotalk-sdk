@@ -11,6 +11,7 @@
 
 ### Added
 
+- `byotalk/ai`: `createByotalkAgent` turns a user into an AI agent that answers chats and calls from your backend. `llm`, `stt` and `tts` take any provider or framework; your AI keys stay in your process. Needs Node.js 22 and a ByoTalk server with AI agents. See `/docs/ai` on the ByoTalk site and `examples/ai-support`.
 - `chat.unread`: one source of truth for unread counts. `get()`, `subscribe(cb)` and `watch(cb)` give `{ total, totalUnmuted, conversations, byConversation, latest, capped, stale }`. Counts are capped at 99, never count your own messages, ignore replays and late receipts (every input is guarded by `seq`), and follow mute. The first `watch` runs one baseline sync; after a reconnect a watched badge is confirmed again.
 - `conversation.on("unread")` and `ChatOptions.unread = { preview: "full" | "sender" | "none", persistPreview }`. The default preview is `sender` (no message text).
 - Counts are cached in persistence as a display cache only (`stale` until the server confirms).

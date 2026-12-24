@@ -164,7 +164,7 @@ agent.on("error", (e) => console.error(e.code, e.message));
 await agent.start();
 ```
 
-- `llm` as `{ baseUrl, model, apiKey }` covers every OpenAI-compatible endpoint: OpenRouter, DeepSeek, GLM, Ollama, your own gateway.
+- `llm` as `{ baseUrl, model, apiKey }` covers every OpenAI-compatible endpoint: OpenRouter, DeepSeek, GLM, Ollama, your own gateway. For OpenAI itself with `tools`, pass a Vercel AI SDK or LangChain model (Responses API).
 - Rules, voice and behaviour can be changed in the dashboard (**AI agents**) without a deploy. Dashboard rules have priority over `instructions` and `context`.
 - Pauses, interruptions, several messages in a row, retries and duplicate events are handled for you.
 - `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.
@@ -172,7 +172,7 @@ await agent.start();
 - [`examples/ai-support/`](examples/ai-support/) is a complete web app: chat, calls, customer context and a tool.
 - Node.js 22 or newer. The framework packages are optional; install only what you use.
 
-Tested with integration tests and fake providers. Not yet verified: real provider accounts, answer delay on real calls. Full guide: `/docs/ai` on the ByoTalk site.
+Tested with fake providers, and with real local models (Ollama, Whisper) in chat and in calls. Not yet verified: accounts of commercial providers, real phones, Safari and Firefox. Full guide: `/docs/ai` on the ByoTalk site.
 
 ## Bring your own database
 

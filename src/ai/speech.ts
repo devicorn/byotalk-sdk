@@ -10,6 +10,8 @@ const RAW_RATE = 24_000;
 const HELP = "Pass a Vercel AI SDK model, { baseUrl, model, apiKey } for an OpenAI-compatible endpoint, or a function.";
 
 const fromBase64 = (s: string) => Uint8Array.from(Buffer.from(s, "base64"));
+/** Speech APIs want ISO 639-1 ("hi"), settings hold a tag ("hi-IN"). */
+const isoLanguage = (tag: string) => tag.split("-")[0]!.toLowerCase();
 const nameOf = (m: Rec) => (typeof m.modelId === "string" ? m.modelId : "ai-sdk");
 
 // ------------------------------------------------------------------ speech to text
@@ -68,8 +70,7 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
       form.set("file", new Blob([req.wav as Uint8Array<ArrayBuffer>], { type: "audio/wav" }), "speech.wav");
       form.set("model", e.model);
       form.set("response_format", "json");
-      // The API wants "hi", settings hold "hi-IN".
-      if (req.language) form.set("language", req.language.split("-")[0]!.toLowerCase());
+      if (req.language) form.set("language", isoLanguage(req.language));
       for (const [k, v] of Object.entries(e.body ?? {})) form.set(k, typeof v === "string" ? v : JSON.stringify(v));
       const res = await fetch(endpointUrl(e, "/audio/transcriptions"), { method: "POST", headers: endpointHeaders(e), body: form, signal: req.signal });
       if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey));
@@ -133,7 +134,7 @@ export function speech(model: object, options: SpeechOptions = {}): TextToSpeech
             outputFormat,
             ...(req.voice ? { voice: req.voice } : {}),
             ...(req.speed && req.speed !== 1 ? { speed: req.speed } : {}),
-            ...(req.language ? { language: req.language } : {}),
+            ...(req.language ? { language: isoLanguage(req.language) } : {}),
             providerOptions: providerOptions ?? {},
             abortSignal: req.signal,
           }));

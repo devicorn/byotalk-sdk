@@ -158,9 +158,9 @@ describe("providers", () => {
       },
     };
     const tts = resolveTTS(model);
-    for (let i = 0; i < 2; i++) for await (const a of tts.speak({ text: "x", voice: "v", speed: 1.2, signal })) expect(a.sampleRate).toBe(24_000);
+    for (let i = 0; i < 2; i++) for await (const a of tts.speak({ text: "x", voice: "v", speed: 1.2, language: "hi-IN", signal })) expect(a.sampleRate).toBe(24_000);
     expect(calls.map((c) => c.outputFormat)).toEqual(["wav", "pcm_24000", "pcm_24000"]);
-    expect(calls[2]).toMatchObject({ voice: "v", speed: 1.2 });
+    expect(calls[2]).toMatchObject({ voice: "v", speed: 1.2, language: "hi" });
     for await (const a of speech(model, { outputFormat: "pcm_44100" }).speak({ text: "x", signal })) expect(a.sampleRate).toBe(44_100);
 
     const heard: unknown[] = [];
