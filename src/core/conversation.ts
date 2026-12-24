@@ -48,7 +48,6 @@ export class Conversation {
   name: string | null;
   metadata: Json;
   members: Member[];
-  unreadCount = 0;
   muted = false;
   /** Last contiguous event applied. */
   lastSeq: number;
@@ -64,6 +63,7 @@ export class Conversation {
   removed = false;
   /** True while the server has messages older than the oldest one loaded; loadOlder() pages through them. */
   hasOlder = false;
+  private emittedUnread = 0;
 
   constructor(
     private readonly chat: Chat,
@@ -76,6 +76,27 @@ export class Conversation {
     this.members = (c.members ?? []).map((m) => ({ ...m }));
     this.lastSeq = c.lastSeq;
     this.muted = c.muted ?? false;
+    if (c.muted !== undefined) chat.tracker.muted(c.id, c.muted);
+    this.emittedUnread = this.unreadCount;
+  }
+
+  /** Unread messages from others, from the client's one unread tracker (`chat.unread`). */
+  get unreadCount(): number {
+    return this.chat.tracker.get().byConversation[this.id]?.count ?? 0;
+  }
+
+  /** Sets the count as if the server reported it at the current lastSeq. */
+  set unreadCount(n: number) {
+    const lastSeq = Math.max(this.chat.tracker.get().byConversation[this.id]?.lastSeq ?? 0, this.lastSeq);
+    this.chat.tracker.syncRow({ id: this.id, lastSeq, unreadCount: n });
+  }
+
+  /** Internal: called after each tracker change; emits "unread" only when this count changed. */
+  emitUnread() {
+    const n = this.unreadCount;
+    if (n === this.emittedUnread) return;
+    this.emittedUnread = n;
+    this.emitter.emit("unread", n);
   }
 
   on(event: "message.new" | "message.updated" | "message.deleted" | "message.failed", cb: (m: Message) => void): Unsubscribe;
@@ -83,6 +104,7 @@ export class Conversation {
   on(event: "receipt", cb: (r: { userId: string; lastReadSeq: number; lastDeliveredSeq: number }) => void): Unsubscribe;
   on(event: "member.added" | "member.removed", cb: (e: MemberEvent) => void): Unsubscribe;
   on(event: "updated" | "removed", cb: () => void): Unsubscribe;
+  on(event: "unread", cb: (count: number) => void): Unsubscribe;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   on(event: string, cb: (...a: any[]) => void): Unsubscribe {
     return this.emitter.on(event, cb);
@@ -193,10 +215,12 @@ export class Conversation {
   async markRead(seq?: number): Promise<void> {
     const target = seq ?? this.latestSeq();
     if (!target) return;
-    this.unreadCount = 0;
-    if (this.chat.transport.isOpen) await this.chat.transport.request("read", { cid: this.id, seq: target });
-    else await this.chat.rest.request("POST", path`/v1/conversations/${this.id}/read`, { body: { seq: target } });
-    this.chat.noteRead(this.id, target);
+    // Optimistic: the badge clears now. The server's read is monotonic, so the ack may be further ahead.
+    this.chat.tracker.ownRead(this.id, target);
+    let ack: { lastReadSeq?: number } | undefined;
+    if (this.chat.transport.isOpen) ack = await this.chat.transport.request<{ lastReadSeq?: number }>("read", { cid: this.id, seq: target });
+    else ack = await this.chat.rest.request<{ lastReadSeq?: number }>("POST", path`/v1/conversations/${this.id}/read`, { body: { seq: target } });
+    this.chat.noteRead(this.id, Math.max(target, typeof ack?.lastReadSeq === "number" ? ack.lastReadSeq : 0));
   }
 
   /** Call on every keystroke; sends at most one `typing start` per 3 s. */
@@ -233,11 +257,13 @@ export class Conversation {
   async mute() {
     await this.chat.rest.request("PUT", path`/v1/conversations/${this.id}/mute`);
     this.muted = true;
+    this.chat.tracker.muted(this.id, true);
   }
 
   async unmute() {
     await this.chat.rest.request("DELETE", path`/v1/conversations/${this.id}/mute`);
     this.muted = false;
+    this.chat.tracker.muted(this.id, false);
   }
 
   async update(input: { name?: string; metadata?: Json }) {
@@ -280,8 +306,9 @@ export class Conversation {
         const m = toMessage(d.message);
         this.messages.upsert(m);
         const mine = m.senderId === this.chat.userId;
+        // The tracker skips own messages and seqs it already counted (a replay after reconnect or sync).
+        this.chat.trackMessage(this.id, seq, d.message);
         if (!mine) {
-          this.unreadCount++;
           this.chat.receipts.delivered(this.id, seq);
           this.clearTyping(m.senderId);
         }
@@ -295,6 +322,8 @@ export class Conversation {
         return;
       }
       case "message.deleted": {
+        const seqOf = this.messages.get(d.id)?.seq;
+        if (seqOf != null) this.chat.tracker.deleted(this.id, seqOf);
         this.messages.patch(d.id, { text: null, attachments: [], metadata: {}, deletedAt: d.deletedAt });
         const m = this.messages.get(d.id);
         if (m) this.emitter.emit("message.deleted", m);
@@ -374,6 +403,8 @@ export class Conversation {
     await this.loadLatest();
     this.held = this.held.filter((h) => h.seq > this.lastSeq);
     this.gapFailures = 0;
+    // Events between the old and the new lastSeq were skipped: their messages were never counted.
+    this.chat.scheduleBaseline();
   }
 
   onReceipt(r: { userId: string; lastReadSeq?: number; lastDeliveredSeq?: number }) {

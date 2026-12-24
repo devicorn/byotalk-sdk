@@ -72,6 +72,17 @@ Message ids are UUIDs made with `crypto.getRandomValues`. Without the polyfill `
   `sending` and is retried after reconnect (with the same `clientMsgId`, so it is stored once). After 24 h it fails.
 - After any interruption the SDK syncs: missed events are fetched by `seq`, in order.
 
+## Unread counts
+
+```ts
+const stop = chat.unread.watch((u) => {
+  badge.textContent = u.totalUnmuted ? String(u.totalUnmuted) : ""; // capped at 99
+});
+conversation.on("unread", (n) => console.log("unread in this conversation:", n));
+```
+
+`createChat({ unread: { preview: "sender" } })`: `"full"` puts sanitized message text in `u.latest.text`, `"sender"` (default) only the sender, `"none"` nothing. Rules and the shared test vectors are in [docs/unread.md](docs/unread.md).
+
 ## Attachments
 
 ```ts

@@ -24,7 +24,7 @@ cd byotalk-sdk/android
 ```kotlin
 // settings.gradle.kts: repositories { mavenLocal(); mavenCentral() }
 dependencies {
-    implementation("com.byotalk:byotalk:0.1.0")
+    implementation("com.byotalk:byotalk:0.2.0")
 }
 ```
 
@@ -89,6 +89,10 @@ val detach = chat.attachLifecycle(application)      // reconnect on foreground /
 
 Threading: the SDK keeps its state on one internal coroutine loop. Call the suspend functions from any dispatcher;
 collect flows wherever you like (`lifecycleScope`, `viewModelScope`).
+
+## Unread counts
+
+`chat.unread` is a `StateFlow<UnreadState>` (`total`, `totalUnmuted`, `byConversation`, `latest`); `conversation.unreadCount` reads the same tracker. Capped at 99; use `formatBadge()` for badge text. Count parity with the TypeScript SDK only: no notifier and no push registration. Behaviour: `docs/unread.md`.
 
 ## Not included
 

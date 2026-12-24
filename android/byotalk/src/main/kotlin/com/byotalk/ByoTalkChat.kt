@@ -12,6 +12,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.awaitClose
@@ -33,6 +34,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 
@@ -176,6 +178,8 @@ class ByoTalkChat(
     val persistence: PersistenceAdapter = MemoryPersistence(),
     httpClient: OkHttpClient = OkHttpClient(),
     sdkName: String = "kotlin",
+    /** How much of the newest unread message [unread] exposes. */
+    unreadPreview: UnreadPreviewMode = UnreadPreviewMode.SENDER,
 ) {
     constructor(
         env: String,
@@ -194,7 +198,7 @@ class ByoTalkChat(
     ) : this(env, TokenSource.Provider(tokenProvider), baseUrl, realtimeUrl, persistence)
 
     companion object {
-        const val SDK_VERSION = "0.1.0"
+        const val SDK_VERSION = "0.2.0"
 
         /** `dev:<userId>`; accepted only by development environments with dev tokens enabled. */
         @JvmStatic
@@ -221,6 +225,17 @@ class ByoTalkChat(
     private val presenceWatchers = LinkedHashMap<Int, PresenceWatcher>()
     private var presenceSeq = 0
     private var syncCursor: String? = null
+    private var unreadWanted = false
+    /** Counts may be missing events: the next sync is a full one (set again when a full sync fails). */
+    @Volatile private var wantBaseline = false
+    private val _unread = MutableStateFlow(UnreadState.EMPTY)
+    private var unreadUnsub: (() -> Unit)? = null
+    internal val tracker = UnreadTracker(
+        me = { userId },
+        requestSync = { scope.launch { scheduleBaseline() } },
+        schedule = { fn -> scope.launch { fn() } },
+        mode = unreadPreview,
+    )
     private var lastError: ChatException? = null
 
     @Volatile var userId: String? = null
@@ -251,6 +266,21 @@ class ByoTalkChat(
     val connectionState: ConnectionState get() = transport.state.value
     val errors: SharedFlow<ChatException> = _errors
 
+    /**
+     * Unread counts for every conversation. Use `unread.value.totalUnmuted` for a badge and [formatBadge] for its text.
+     * First use asks the server for a full sync, so counts are exact after a restart.
+     */
+    val unread: StateFlow<UnreadState>
+        get() {
+            if (!unreadWanted) {
+                unreadWanted = true
+                unreadUnsub = tracker.subscribe { _unread.value = it }
+                _unread.value = tracker.get()
+                if (transport.isOpen) scope.launch { runCatching { runSync(full = true) } }
+            }
+            return _unread
+        }
+
     internal suspend fun <T> onLoop(block: suspend () -> T): T = withContext(loop) { block() }
 
     /** Namespaced persistence key for this environment and user. */
@@ -270,6 +300,7 @@ class ByoTalkChat(
     suspend fun disconnect() = onLoop {
         receipts.flush()
         transport.stop()
+        tracker.markStale()
     }
 
     /** Reconnect now, resetting backoff (app came to the foreground, network came back). */
@@ -280,6 +311,7 @@ class ByoTalkChat(
     /** Deletes what this user left in persistence (unsent messages, sync cursor). Call on sign-out, before disconnect. */
     suspend fun clearLocalData() {
         for (k in listOf("outbox", "cursor")) persistence.delete(key(k))
+        tracker.clear()
     }
 
     // ------------------------------------------------------------------ sync after hello (docs/08 §7.2)
@@ -287,6 +319,11 @@ class ByoTalkChat(
     private suspend fun afterHello() {
         val hello = transport.hello ?: return
         val firstUser = userId == null || userId != hello.userId
+        if (userId != null && userId != hello.userId) {
+            // Another user on the same client: drop the previous user's counts and previews, then a full sync.
+            tracker.clear()
+            wantBaseline = true
+        }
         userId = hello.userId
         if (firstUser || syncCursor == null) {
             syncCursor = persistence.get(key("cursor"))
@@ -295,7 +332,7 @@ class ByoTalkChat(
         transport.setState(ConnectionState.SYNCING)
         try {
             coroutineScope {
-                listOf(async { runSync() }, async { outbox.flush() }, async { rewatchPresence(null) }).awaitAll()
+                listOf(async { runSync(full = unreadWanted) }, async { outbox.flush() }, async { rewatchPresence(null) }).awaitAll()
             }
         } catch (e: ChatException) {
             // The socket is up; serve live events and let the next hello retry the sync.
@@ -304,19 +341,48 @@ class ByoTalkChat(
         if (transport.isOpen) transport.setState(ConnectionState.CONNECTED)
     }
 
-    private suspend fun runSync() {
-        val r = transport.request("sync", buildJsonObject { put("cursor", syncCursor?.let(::JsonPrimitive) ?: JsonNull) }, 10_000).o()
+    /** Internal: counts may be missing events (a conversation resync jumped ahead): ask for a full sync. */
+    internal fun scheduleBaseline() {
+        wantBaseline = true
+        if (!transport.isOpen) return // the next hello's sync is the full one
+        scope.launch { runCatching { runSync() } }
+    }
+
+    private val syncMutex = kotlinx.coroutines.sync.Mutex()
+
+    /** Syncs run one at a time so an older reply never lands after a newer one. */
+    private suspend fun runSync(full: Boolean = false) = syncMutex.withLock { doSync(full) }
+
+    private suspend fun doSync(full: Boolean) {
+        val isFull = full || wantBaseline
+        wantBaseline = false
+        val cursor0 = if (isFull) null else syncCursor
+        val r = try {
+            transport.request("sync", buildJsonObject { put("cursor", cursor0?.let(::JsonPrimitive) ?: JsonNull) }, 10_000).o()
+        } catch (e: Exception) {
+            if (isFull) wantBaseline = true
+            throw e
+        }
         val list = r.list("conversations").map { it.o() }
+        val rows = ArrayList<UnreadSyncRow>()
         for (c in list) {
             val id = c.str("id") ?: continue
             val lastSeq = c.long("lastSeq") ?: 0
             val unread = c.long("unreadCount")?.toInt() ?: 0
+            rows.add(UnreadSyncRow(id, lastSeq, unread, c.long("lastReadSeq"), (c["muted"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()))
             summaryMap[id]?.let { summaryMap[id] = it.copy(lastSeq = lastSeq, unreadCount = unread) }
-            val conv = convs[id] ?: continue
-            conv.unreadCount = unread
-            if (lastSeq > conv.lastSeq) runCatching { conv.catchUp() }
         }
-        for (id in r.list("removed")) convs[(id as JsonPrimitive).content]?.markRemoved()
+        // Counts first, catch-up after: the replayed message.new events are then at or below the row's lastSeq and are not counted again.
+        if (r.bool("fullReload") == true) tracker.fullReload(rows) else for (row in rows) tracker.syncRow(row)
+        for (row in rows) {
+            val conv = convs[row.id] ?: continue
+            if (row.lastSeq > conv.lastSeq) runCatching { conv.catchUp() }
+        }
+        for (id in r.list("removed")) {
+            val rid = (id as JsonPrimitive).content
+            tracker.removed(rid)
+            convs[rid]?.markRemoved()
+        }
         if (r.bool("fullReload") || list.any { !summaryMap.containsKey(it.str("id")) }) runCatching { refreshSummaries() }
         else notifySummaries()
         val cursor = r.str("cursor")
@@ -334,11 +400,17 @@ class ByoTalkChat(
                 val seq = f.long("seq") ?: return
                 val e = f.str("e") ?: return
                 val conv = convs[cid]
+                // An opened conversation feeds the tracker itself, in seq order after any catch-up.
                 conv?.applyEvent(seq, e, d)
+                feedTracker(cid, seq, e, d, opened = conv != null)
                 updateSummary(e, cid, seq, d)
                 if (e == "conversation.created" && conv == null) notifySummaries()
             }
-            "receipt" -> convs[d.str("cid")]?.onReceipt(d)
+            "receipt" -> {
+                val cid = d.str("cid")
+                if (cid != null && d.str("userId") == userId) d.long("lastReadSeq")?.let { tracker.ownRead(cid, it) }
+                convs[cid]?.onReceipt(d)
+            }
             "typing" -> convs[d.str("cid")]?.onTyping(d.str("userId") ?: return, d.str("state") ?: return)
             "presence" -> {
                 val p = json.decodeFromJsonElement(Presence.serializer(), d)
@@ -347,6 +419,22 @@ class ByoTalkChat(
             "resync_required" -> convs[d.str("cid")]?.let { c -> scope.launch { c.resync() } }
             "resync_hint" -> scope.launch { runCatching { runSync() } }
         }
+    }
+
+    private fun feedTracker(cid: String, seq: Long, e: String, d: JsonObject, opened: Boolean) {
+        when (e) {
+            "message.new" -> if (!opened) d["message"]?.let { trackMessage(cid, seq, toMessage(it)) }
+            "message.deleted" -> if (!opened) d.long("seq")?.let { tracker.deleted(cid, it) }
+            "member.removed" -> if (d.str("userId") == userId) tracker.removed(cid)
+        }
+    }
+
+    /** Internal: feeds one `message.new` to the tracker (it skips own messages and seqs it already counted). */
+    internal fun trackMessage(cid: String, seq: Long, m: Message) {
+        val id = m.id ?: return
+        tracker.message(
+            UnreadMessageInput(cid, id, m.seq ?: seq, m.senderId, if (m.text == null && m.attachments.isNotEmpty()) "attachment" else "text", m.text, m.createdAt),
+        )
     }
 
     private fun updateSummary(e: String, cid: String, seq: Long, d: JsonObject) {
@@ -399,6 +487,7 @@ class ByoTalkChat(
     internal fun dropConversation(id: String) {
         convs.remove(id)
         summaryMap.remove(id)
+        tracker.removed(id)
         notifySummaries()
     }
 
@@ -412,7 +501,6 @@ class ByoTalkChat(
                 conv.loadLatest()
                 val members = rest.request("GET", listOf("v1", "conversations", c.id, "members")).o()
                 conv.members = json.decodeFromJsonElement(ListSerializer(Member.serializer()), members["data"] ?: JsonArray(emptyList()))
-                conv.unreadCount = summaryMap[c.id]?.unreadCount ?: 0
                 if (transport.isOpen) runCatching { conv.catchUp() }
                 conv
             } catch (e: Exception) {

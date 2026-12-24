@@ -50,8 +50,7 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
         private set
     @Volatile var members: List<Member> = c.members.orEmpty()
         internal set
-    @Volatile var unreadCount = 0
-        internal set
+    val unreadCount: Int get() = chat.tracker.get().byConversation[id]?.count ?: 0
     @Volatile var muted = c.muted ?: false
         private set
     /** Last contiguous event applied. */
@@ -183,7 +182,7 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
     suspend fun markRead(seq: Long? = null): Unit = chat.onLoop {
         val target = seq ?: latestSeq()
         if (target == 0L) return@onLoop
-        unreadCount = 0
+        chat.tracker.ownRead(id, target)
         val body = buildJsonObject { put("cid", id); put("seq", target) }
         if (chat.transport.isOpen) chat.transport.request("read", body)
         else chat.rest.request("POST", path("read"), body = buildJsonObject { put("seq", target) })
@@ -223,11 +222,13 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
     suspend fun mute() {
         chat.rest.request("PUT", path("mute"))
         muted = true
+        chat.tracker.muted(id, true)
     }
 
     suspend fun unmute() {
         chat.rest.request("DELETE", path("mute"))
         muted = false
+        chat.tracker.muted(id, false)
     }
 
     suspend fun update(name: String? = null, metadata: JsonObject? = null) {
@@ -264,8 +265,8 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
             "message.new" -> {
                 val m = toMessage(d["message"] ?: return)
                 messages.upsert(m)
+                chat.trackMessage(id, seq, m)
                 if (m.senderId != chat.userId) {
-                    unreadCount++
                     chat.receipts.delivered(id, seq)
                     clearTyping(m.senderId)
                 }
@@ -278,6 +279,7 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
             }
             "message.deleted" -> {
                 val mid = d.str("id") ?: return
+                messages.get(mid)?.seq?.let { chat.tracker.deleted(id, it) }
                 messages.patch(mid) { it.copy(text = null, attachments = emptyList(), metadata = EMPTY_JSON, deletedAt = d.str("deletedAt")) }
                 messages.get(mid)?.let { emit(ConversationEvent.MessageDeleted(it)) }
             }
@@ -339,6 +341,8 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
         loadLatest()
         held = held.filter { it.seq > lastSeq }.toMutableList()
         gapFailures = 0
+        // Events between the old and the new lastSeq were skipped: their messages were never counted.
+        chat.scheduleBaseline()
     }
 
     internal fun onReceipt(d: JsonObject) {

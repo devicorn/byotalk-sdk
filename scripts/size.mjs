@@ -6,4 +6,6 @@ const BUDGET = 25 * 1024;
 const out = await build({ entryPoints: ["src/core/index.ts"], bundle: true, minify: true, format: "esm", write: false, platform: "neutral" });
 const size = gzipSync(out.outputFiles[0].contents).length;
 console.log(`core: ${(size / 1024).toFixed(1)} KB gzip (budget ${BUDGET / 1024} KB)`);
-if (size > BUDGET) process.exit(1);
+let failed = size > BUDGET;
+
+if (failed) process.exit(1);

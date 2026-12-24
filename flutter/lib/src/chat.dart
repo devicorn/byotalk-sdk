@@ -9,9 +9,10 @@ import 'conversation.dart';
 import 'models.dart';
 import 'rest.dart';
 import 'transport.dart';
+import 'unread.dart';
 import 'util.dart';
 
-const sdkVersion = '0.1.0';
+const sdkVersion = '0.2.0';
 const _outboxTtl = Duration(hours: 24);
 
 class OutboxEntry {
@@ -178,6 +179,17 @@ class ReceiptBatcher {
   }
 }
 
+/// Builds the tracker input for a `message.new` (internal).
+UnreadMessageInput trackerInput(String cid, String mid, int seq, Message m) => UnreadMessageInput(
+      conversationId: cid,
+      id: mid,
+      seq: m.seq ?? seq,
+      senderId: m.senderId,
+      type: m.text == null && m.attachments.isNotEmpty ? 'attachment' : 'text',
+      text: m.text,
+      createdAt: m.createdAt,
+    );
+
 class ByoTalkChat {
   /// `dev:<userId>`; accepted only by development environments with dev tokens enabled.
   static String devToken(String userId) => 'dev:$userId';
@@ -199,6 +211,45 @@ class ByoTalkChat {
   String? _syncCursor;
   final _connectWaiters = <Completer<void>>[];
   String? _userId;
+  final UnreadPreviewMode _unreadPreview;
+  bool _unreadWanted = false;
+
+  /// Counts may be missing events: the next sync is a full one (set again when a full sync fails).
+  bool _wantBaseline = false;
+
+  /// Shared unread tracker (internal; use [unread] and [unreadUpdates]).
+  late final UnreadTracker tracker = UnreadTracker(
+    me: () => _userId,
+    requestSync: scheduleBaseline,
+    preview: _unreadPreview,
+  );
+
+  /// Unread counts across all conversations. Use `unread.totalUnmuted` for a badge. Starts a full sync on first use.
+  UnreadState get unread {
+    _wantUnread();
+    return tracker.get();
+  }
+
+  /// The current unread state, then every change. Cancel the subscription to stop.
+  Stream<UnreadState> unreadUpdates() {
+    _wantUnread();
+    late StreamController<UnreadState> c;
+    void Function()? unsub;
+    c = StreamController<UnreadState>(
+      onListen: () {
+        c.add(tracker.get());
+        unsub = tracker.subscribe(c.add);
+      },
+      onCancel: () => unsub?.call(),
+    );
+    return c.stream;
+  }
+
+  void _wantUnread() {
+    if (_unreadWanted) return;
+    _unreadWanted = true;
+    if (transport.isOpen) _runSync(full: true).catchError((_) {});
+  }
 
   /// [token] is a user token String, or a `Future<String> Function()` that fetches one from your backend
   /// (called before the token expires and after `token_expired`). Never pass a secret key (`sk_…`).
@@ -211,7 +262,9 @@ class ByoTalkChat {
     String sdkName = 'dart',
     http.Client? httpClient,
     SocketConnector? connector,
-  }) : persistence = persistence ?? MemoryPersistence() {
+    UnreadPreviewMode unreadPreview = UnreadPreviewMode.sender,
+  })  : persistence = persistence ?? MemoryPersistence(),
+        _unreadPreview = unreadPreview {
     if (env.isEmpty) throw ChatException('invalid_request', 'env is required', type: 'invalid_request');
     if (token is String && token.startsWith('sk_')) {
       throw ChatException('invalid_request',
@@ -263,11 +316,15 @@ class ByoTalkChat {
 
   /// Deletes what this user left in persistence (unsent messages, sync cursor). Call on sign-out, before
   /// disconnect.
-  Future<void> clearLocalData() => Future.wait([persistence.delete(key('outbox')), persistence.delete(key('cursor'))]);
+  Future<void> clearLocalData() {
+    tracker.clear();
+    return Future.wait([persistence.delete(key('outbox')), persistence.delete(key('cursor'))]);
+  }
 
   /// Closes the socket (code 1000); call [connect] again to come back (e.g. on app resume).
   Future<void> disconnect() async {
     receipts.flush();
+    tracker.markStale();
     transport.stop();
   }
 
@@ -291,6 +348,11 @@ class ByoTalkChat {
     final hello = transport.hello!;
     final helloUser = hello['userId'] as String;
     final firstUser = _userId == null || _userId != helloUser;
+    if (_userId != null && _userId != helloUser) {
+      // Another user on the same client: drop the previous user's counts and previews, then a full sync.
+      tracker.clear();
+      _wantBaseline = true;
+    }
     _userId = helloUser;
     if (firstUser || _syncCursor == null) {
       _syncCursor = await persistence.get(key('cursor'));
@@ -298,7 +360,7 @@ class ByoTalkChat {
     }
     transport.setState(ChatConnectionState.syncing);
     try {
-      await Future.wait([_runSync(), outbox.flush(), _rewatchPresence()]);
+      await Future.wait([_runSync(full: _unreadWanted), outbox.flush(), _rewatchPresence()]);
     } catch (_) {
       // The socket is up; serve live events and let the next hello retry the sync.
     }
@@ -306,9 +368,52 @@ class ByoTalkChat {
     _resolveConnect();
   }
 
-  Future<void> _runSync() async {
-    final r = await transport.request('sync', {'cursor': _syncCursor}, timeout: const Duration(seconds: 10)) as Map;
+  /// Counts may be missing events (a conversation resync jumped ahead): ask for a full sync (internal).
+  void scheduleBaseline() {
+    _wantBaseline = true;
+    if (!transport.isOpen) return; // the next hello's sync is the full one
+    _runSync().catchError((_) {});
+  }
+
+  Future<void> _syncTail = Future.value();
+
+  /// Syncs run one at a time so an older reply never lands after a newer one.
+  Future<void> _runSync({bool full = false}) {
+    final run = _syncTail.then((_) => _doSync(full: full));
+    _syncTail = run.catchError((_) {});
+    return run;
+  }
+
+  Future<void> _doSync({required bool full}) async {
+    full = full || _wantBaseline;
+    _wantBaseline = false;
+    final Map r;
+    try {
+      r = await transport.request('sync', {'cursor': full ? null : _syncCursor},
+          timeout: const Duration(seconds: 10)) as Map;
+    } catch (_) {
+      if (full) _wantBaseline = true;
+      rethrow;
+    }
     final convs = [for (final c in r['conversations'] as List) Json.from(c as Map)];
+    final rows = [
+      for (final c in convs)
+        UnreadSyncRow(
+          id: c['id'] as String,
+          lastSeq: (c['lastSeq'] as num).toInt(),
+          unreadCount: (c['unreadCount'] as num?)?.toInt() ?? 0,
+          lastReadSeq: (c['lastReadSeq'] as num?)?.toInt(),
+          muted: c['muted'] as bool?,
+        )
+    ];
+    if (r['fullReload'] == true || full) {
+      tracker.fullReload(rows);
+    } else {
+      rows.forEach(tracker.syncRow);
+    }
+    for (final id in r['removed'] as List? ?? const []) {
+      tracker.removed(id as String);
+    }
     for (final c in convs) {
       final id = c['id'] as String, lastSeq = (c['lastSeq'] as num).toInt();
       final unread = (c['unreadCount'] as num?)?.toInt() ?? 0;
@@ -316,10 +421,7 @@ class ByoTalkChat {
         ?..lastSeq = lastSeq
         ..unreadCount = unread;
       final conv = _convs[id];
-      if (conv != null) {
-        conv.unreadCount = unread;
-        if (lastSeq > conv.lastSeq) await conv.catchUp().catchError((_) {});
-      }
+      if (conv != null && lastSeq > conv.lastSeq) await conv.catchUp().catchError((_) {});
     }
     for (final id in r['removed'] as List? ?? const []) {
       _convs[id]?.markRemoved();
@@ -342,10 +444,15 @@ class ByoTalkChat {
         final cid = f['cid'] as String?, seq = (f['seq'] as num?)?.toInt(), e = f['e'] as String?;
         if (cid == null || seq == null || e == null) return;
         final conv = _convs[cid];
+        // An opened conversation feeds the tracker itself, in seq order after any catch-up.
+        _feedTracker(e, cid, seq, d, opened: conv != null);
         conv?.applyEvent(seq, e, d);
         _updateSummary(e, cid, seq, d);
         if (e == 'conversation.created' && conv == null) _notifySummaries();
       case 'receipt':
+        if (d['userId'] == _userId && d['lastReadSeq'] is num && d['cid'] is String) {
+          tracker.ownRead(d['cid'] as String, (d['lastReadSeq'] as num).toInt());
+        }
         _convs[d['cid']]?.onReceipt(d);
       case 'typing':
         _convs[d['cid']]?.onTyping(d['userId'] as String, d['state'] as String);
@@ -358,6 +465,23 @@ class ByoTalkChat {
         _convs[d['cid']]?.resync().catchError((_) {});
       case 'resync_hint':
         _runSync().catchError((_) {});
+    }
+  }
+
+  void _feedTracker(String e, String cid, int seq, Json d, {required bool opened}) {
+    switch (e) {
+      case 'message.new':
+        if (opened || d['message'] is! Map) return;
+        final m = Message.fromJson(Json.from(d['message'] as Map));
+        final mid = m.id;
+        if (mid == null) return;
+        tracker.message(trackerInput(cid, mid, seq, m));
+      case 'message.deleted':
+        if (opened || d['id'] is! String) return;
+        final s = (d['seq'] as num?)?.toInt();
+        if (s != null) tracker.deleted(cid, s);
+      case 'member.removed':
+        if (d['userId'] == _userId) tracker.removed(cid);
     }
   }
 
@@ -437,7 +561,6 @@ class ByoTalkChat {
         await conv.loadLatest();
         final members = await rest.request('GET', '/v1/conversations/${seg(id)}/members') as Map;
         conv.members = [for (final m in members['data'] as List) Member.fromJson(Json.from(m as Map))];
-        conv.unreadCount = _summaries[id]?.unreadCount ?? 0;
         if (transport.isOpen) await conv.catchUp().catchError((_) {});
         return conv;
       } catch (_) {

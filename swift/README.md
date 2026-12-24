@@ -64,6 +64,10 @@ Secret keys (`sk_...`) are refused by the initializer. On sign-out: `await chat.
 
 Not included: calls, attachment uploads.
 
+## Unread counts
+
+`chat.unread` (current `UnreadState`) and `chat.unreadUpdates()` (`AsyncStream`) cover all conversations; `conversation.unreadCount` reads the same tracker. Capped at 99; `formatBadge()` makes badge text. Count parity with the TypeScript SDK only: no notifier and no push registration. Behaviour: `docs/unread.md`.
+
 ## Tests
 
 Run from the repository root (where `Package.swift` is):

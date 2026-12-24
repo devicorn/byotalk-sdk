@@ -1,6 +1,6 @@
 name: byotalk
 description: ByoTalk chat SDK for Flutter and Dart. Realtime messaging over the chat.v1 WebSocket protocol with sync, offline outbox, receipts, typing and presence.
-version: 0.1.0
+version: 0.2.0
 homepage: https://byotalk.com
 
 environment:

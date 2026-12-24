@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Unread counts, parity with the TypeScript core (shared vectors in `test/vectors/unread.json`): `chat.unread`, `chat.unreadUpdates()`, `conversation.unreadCount` from one tracker. Capped at 99, own messages never count, read receipts from other devices clear the count, deletes and removals adjust it.
+- New `unreadPreview` option on `ByoTalkChat` (`UnreadPreviewMode.sender` default, `.full`, `.none`).
+- `formatBadge()` and `sanitizePreview()` helpers.
+- A full sync runs after hello once unread is used. This is count parity only: no notifier and no push registration.
+
 ## 0.1.0
 
 First release of the Dart / Flutter SDK (chat only).

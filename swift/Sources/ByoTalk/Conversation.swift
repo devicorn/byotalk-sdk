@@ -18,7 +18,8 @@ public final class Conversation {
     public internal(set) var name: String?
     public internal(set) var metadata: Json
     public internal(set) var members: [Member]
-    public internal(set) var unreadCount = 0
+    /// Unread messages here, from the shared tracker (capped at 99).
+    public var unreadCount: Int { chat.tracker.get().byConversation[id]?.count ?? 0 }
     public internal(set) var muted: Bool
     /// Last contiguous event applied.
     public internal(set) var lastSeq: Int
@@ -149,7 +150,7 @@ public final class Conversation {
     public func markRead(_ seq: Int? = nil) async throws {
         let target = seq ?? latestSeq
         guard target > 0 else { return }
-        unreadCount = 0
+        chat.tracker.ownRead(id, target)
         if chat.transport.isOpen {
             _ = try await chat.transport.request("read", ["cid": .string(id), "seq": .number(Double(target))])
         } else {
@@ -187,11 +188,13 @@ public final class Conversation {
     public func mute() async throws {
         let _: JSON = try await chat.rest.request("PUT", "\(base)/mute")
         muted = true
+        chat.tracker.muted(id, true)
     }
 
     public func unmute() async throws {
         let _: JSON = try await chat.rest.request("DELETE", "\(base)/mute")
         muted = false
+        chat.tracker.muted(id, false)
     }
 
     /// Renames or replaces metadata; everyone (including this object) picks it up from `conversation.updated`.
@@ -233,8 +236,10 @@ public final class Conversation {
         case "message.new":
             guard let m = try? d["message"]?.decode(Message.self) else { return }
             messages.upsert(m)
+            if let mid = m.id {
+                chat.tracker.message(UnreadMessageInput(conversationId: id, id: mid, seq: m.seq ?? seq, senderId: m.senderId, type: (m.text == nil && !m.attachments.isEmpty) ? "attachment" : "text", text: m.text, createdAt: m.createdAt))
+            }
             if m.senderId != chat.userId {
-                unreadCount += 1
                 chat.receipts.delivered(id, seq)
                 clearTyping(m.senderId)
             }
@@ -245,6 +250,7 @@ public final class Conversation {
             emitter.yield(.messageUpdated(messages.get(m.id!) ?? m))
         case "message.deleted":
             guard let mid = d["id"]?.string else { return }
+            if let ms = messages.get(mid)?.seq { chat.tracker.deleted(id, ms) }
             _ = messages.patch(mid) { m in
                 m.text = nil
                 m.attachments = []
@@ -338,6 +344,8 @@ public final class Conversation {
         try await loadLatest()
         held.removeAll { $0.seq <= lastSeq }
         gapFailures = 0
+        // Events between the old and the new lastSeq were skipped: their messages were never counted.
+        chat.scheduleBaseline()
     }
 
     func onReceipt(userId: String, lastReadSeq: Int?, lastDeliveredSeq: Int?) {

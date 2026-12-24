@@ -6,10 +6,11 @@ import { memoryPersistence } from "./persistence.js";
 import { RestClient } from "./rest.js";
 import { Transport, type WebSocketCtor } from "./transport.js";
 import type { ConnectionState, ConversationSummary, Json, Message, Page, PersistenceAdapter, Presence, SearchHit, Unsubscribe, WireData, WireFrame } from "./types.js";
+import { UnreadTracker, type PreviewMode, type UnreadConversation, type UnreadState } from "./unread.js";
 import { backoffDelay, Emitter, path } from "./util.js";
 import { Uploader } from "./uploader.js";
 
-export const SDK_VERSION = "0.3.1";
+export const SDK_VERSION = "0.4.0";
 
 export interface ChatOptions {
   env: string;
@@ -23,6 +24,11 @@ export interface ChatOptions {
   WebSocket?: WebSocketCtor;
   /** Identifies the platform in the connect URL (react-native sets "react-native"). */
   sdkName?: string;
+  /**
+   * Unread counts (`chat.unread`). `preview`: what the latest-message preview keeps ("sender" by default; "full" adds the
+   * text, "none" drops the sender). `persistPreview`: also store previews in the persisted snapshot (off by default).
+   */
+  unread?: { preview?: PreviewMode; persistPreview?: boolean };
 }
 
 interface OutboxEntry {
@@ -218,6 +224,18 @@ export class Chat {
   private connectWaiters: { resolve: () => void; reject: (e: ChatError) => void }[] = [];
   private _userId: string | null = null;
   private readonly level: number;
+  /** Internal: the one source of unread counts (docs/unread.md). */
+  readonly tracker: UnreadTracker;
+  private syncChain: Promise<void> = Promise.resolve();
+  /** The next sync goes without a cursor: a cursor delta never carries reads, so only a full sync confirms every count. */
+  private wantBaseline = false;
+  private baselined = false;
+  private fullInFlight = false;
+  private unreadWatched = false;
+  private baselineTimer: ReturnType<typeof setTimeout> | null = null;
+  private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private unreadLoad: Promise<void> | null = null;
+  private summaryNotify = false;
 
   constructor(opts: ChatOptions) {
     if (!opts?.env) throw new ChatError({ code: "invalid_request", type: "invalid_request", message: "env is required" });
@@ -251,6 +269,18 @@ export class Chat {
     this.uploader = new Uploader(this.rest);
     this.level = { silent: 0, error: 1, warn: 2, info: 3, debug: 4 }[opts.logLevel ?? "warn"];
     if (typeof opts.token === "string" && opts.token.startsWith("dev:")) this._userId = opts.token.slice(4);
+    this.tracker = new UnreadTracker({
+      me: () => this._userId ?? undefined,
+      requestSync: () => this.scheduleBaseline(),
+      preview: opts.unread?.preview,
+      persistPreview: opts.unread?.persistPreview,
+    });
+    // Runs once per burst (the tracker coalesces changes in a microtask).
+    this.tracker.subscribe(() => {
+      for (const conv of this.convs.values()) conv.emitUnread();
+      this.notifySummaries();
+      this.scheduleSnapshot();
+    });
 
     this.transport.on("state", (s: ConnectionState) => {
       this.emitter.emit("connection", s);
@@ -283,19 +313,46 @@ export class Chat {
     if (this.transport.state === "connected") return Promise.resolve();
     const p = new Promise<void>((resolve, reject) => this.connectWaiters.push({ resolve, reject }));
     if (this.transport.state === "failed") this.transport.state = "disconnected";
+    void this.loadUnread();
     this.transport.start();
     return p;
   }
 
-  /** Deletes what this user left in persistence (unsent messages, sync cursor). Call on sign-out, before disconnect. */
+  /** Deletes what this user left in persistence (unsent messages, sync cursor, unread snapshot). Call on sign-out, before disconnect. */
   async clearLocalData(): Promise<void> {
-    await Promise.all(["outbox", "cursor"].map((k) => this.persistence.delete(this.key(k))));
+    this.cancelSnapshot();
+    await Promise.all(["outbox", "cursor", "unread"].map((k) => this.persistence.delete(this.key(k))));
   }
 
   async disconnect(): Promise<void> {
     this.receipts.flush();
+    this.cancelSnapshot();
+    if (this.baselineTimer) clearTimeout(this.baselineTimer); // wantBaseline stays set: the next hello does it
+    this.baselineTimer = null;
     this.transport.stop();
   }
+
+  /**
+   * Unread counts for every conversation, from one tracker that live events, sync, receipts and markRead all feed.
+   * `get()` returns the same object until something changes; `subscribe` fits React's useSyncExternalStore.
+   * `watch` calls back now and on every change; the first watch asks the server for a full baseline once.
+   */
+  readonly unread = {
+    get: (): UnreadState => this.tracker.get(),
+    subscribe: (cb: (state: UnreadState) => void): Unsubscribe => this.tracker.subscribe((state) => cb(state)),
+    watch: (cb: (state: UnreadState) => void): Unsubscribe => {
+      const off = this.tracker.subscribe((state) => cb(state));
+      cb(this.tracker.get());
+      if (!this.unreadWatched) {
+        this.unreadWatched = true;
+        if (!this.baselined && !this.fullInFlight) {
+          if (this.transport.isOpen) void this.runSync(true).catch(() => {});
+          else this.wantBaseline = true; // the hello's sync does it
+        }
+      }
+      return off;
+    },
+  };
 
   on(event: "connection", cb: (s: ConnectionState) => void): Unsubscribe;
   on(event: "error", cb: (e: ChatError) => void): Unsubscribe;
@@ -318,11 +375,22 @@ export class Chat {
   private async afterHello() {
     const hello = this.transport.hello!;
     const firstUser = this._userId === null || this._userId !== hello.userId;
+    if (this._userId !== null && this._userId !== hello.userId) {
+      // Another user on the same client: their counts start from their own snapshot and a full sync.
+      this.cancelSnapshot();
+      this.tracker.clear();
+      this.unreadLoad = null;
+      this.baselined = false;
+      this.wantBaseline = true;
+    }
     this._userId = hello.userId;
     if (firstUser || this.syncCursor === null) {
       this.syncCursor = await this.persistence.get(this.key("cursor"));
       await this.outbox.load();
     }
+    await this.loadUnread();
+    // Own read receipts sent while this socket was down are lost: a watched badge re-confirms after every reconnect.
+    if (this.unreadWatched) this.wantBaseline = true;
     this.transport.setState("syncing");
     try {
       await Promise.all([this.runSync(), this.outbox.flush(), this.rewatchPresence(), this.rejoinLive()]);
@@ -336,23 +404,52 @@ export class Chat {
     for (const w of this.connectWaiters.splice(0)) w.resolve();
   }
 
-  private async runSync() {
-    const r = await this.transport.request<{ conversations: { id: string; lastSeq: number; unreadCount: number }[]; removed: string[]; cursor: string; fullReload: boolean }>(
-      "sync",
-      { cursor: this.syncCursor },
-      10_000,
-    );
+  /** Syncs run one at a time so an older reply never lands after a newer one. `full` sends no cursor. */
+  private runSync(full = false): Promise<void> {
+    const run = this.syncChain.then(() => this.doSync(full));
+    this.syncChain = run.catch(() => {});
+    return run;
+  }
+
+  private async doSync(force: boolean) {
+    const full = force || this.wantBaseline;
+    this.wantBaseline = false;
+    this.fullInFlight = full;
+    // A full reply lists every membership and no `removed`: what we knew before the request and is missing was removed.
+    const known = [...new Set([...this.convs.keys(), ...this.summaries.keys()])];
+    let r: { conversations: { id: string; lastSeq: number; unreadCount: number }[]; removed: string[]; cursor: string; fullReload: boolean };
+    try {
+      r = await this.transport.request("sync", { cursor: full ? null : this.syncCursor }, 10_000);
+    } catch (err) {
+      if (full) this.wantBaseline = true;
+      throw err;
+    } finally {
+      this.fullInFlight = false;
+    }
+    if (r.fullReload) this.baselined = true;
+    // Counts first, catch-up after: the replayed message.new events are then at or below the row's lastSeq and are not counted again.
+    const rows = r.conversations.map((c) => ({ id: c.id, lastSeq: c.lastSeq, unreadCount: c.unreadCount }));
+    if (r.fullReload) this.tracker.fullReload(rows);
+    else for (const row of rows) this.tracker.syncRow(row);
     for (const c of r.conversations) {
       const s = this.summaries.get(c.id);
-      if (s) this.summaries.set(c.id, { ...s, lastSeq: c.lastSeq, unreadCount: c.unreadCount });
+      if (s) this.summaries.set(c.id, { ...s, lastSeq: Math.max(s.lastSeq, c.lastSeq) });
       const conv = this.convs.get(c.id);
-      if (conv) {
-        if (c.lastSeq > conv.lastSeq) await conv.catchUp().catch(() => {});
-        // After the catch-up: replayed message.new events already bumped the count, the server's value is the truth.
-        conv.unreadCount = c.unreadCount;
-      }
+      if (conv && c.lastSeq > conv.lastSeq) await conv.catchUp().catch(() => {});
     }
-    for (const id of r.removed) this.convs.get(id)?.markRemoved();
+    const removed = new Set(r.removed);
+    if (r.fullReload) {
+      const listed = new Set(r.conversations.map((c) => c.id));
+      // Livestreams can be watched without membership, so a missing one proves nothing.
+      const isLive = (id: string) => this.live.has(id) || (this.convs.get(id) ?? this.summaries.get(id))?.type === "livestream";
+      for (const id of known) if (!listed.has(id) && !isLive(id) && (this.convs.has(id) || this.summaries.has(id))) removed.add(id);
+    }
+    for (const id of removed) {
+      this.tracker.removed(id);
+      const conv = this.convs.get(id);
+      if (conv) conv.markRemoved();
+      else this.summaries.delete(id);
+    }
     if (r.fullReload || r.conversations.some((c) => !this.summaries.has(c.id))) await this.refreshSummaries().catch(() => {});
     else this.notifySummaries();
     this.syncCursor = r.cursor;
@@ -366,12 +463,17 @@ export class Chat {
       case "event": {
         if (!f.cid || f.seq === undefined || !f.e) return;
         const conv = this.convs.get(f.cid);
+        // A conversation object feeds the tracker itself, in seq order after any catch-up.
         if (conv) conv.applyEvent(f.seq, f.e, f.d);
+        else if (f.e === "message.new") this.trackMessage(f.cid, f.seq, f.d.message);
+        else if (f.e === "message.deleted") this.trackDeleted(f.cid, f.d.id);
         this.updateSummary({ e: f.e, cid: f.cid, seq: f.seq, d: f.d });
         if (f.e === "conversation.created" && !conv) this.notifySummaries();
         return;
       }
       case "receipt":
+        // The server sends our own read receipts too: another device read this conversation.
+        if (f.d.userId === this._userId && typeof f.d.lastReadSeq === "number") this.noteRead(f.d.cid, f.d.lastReadSeq);
         this.convs.get(f.d.cid)?.onReceipt(f.d);
         return;
       case "typing":
@@ -392,6 +494,7 @@ export class Chat {
   private updateSummary(f: { e: string; cid: string; seq: number; d: WireData }) {
     const s = this.summaries.get(f.cid);
     if (f.e === "member.removed" && f.d.userId === this._userId) {
+      this.tracker.removed(f.cid);
       this.summaries.delete(f.cid);
       return this.notifySummaries();
     }
@@ -400,10 +503,7 @@ export class Chat {
       return;
     }
     const next: ConversationSummary = { ...s, lastSeq: Math.max(s.lastSeq, f.seq), lastActivityAt: new Date().toISOString() };
-    if (f.e === "message.new") {
-      next.lastMessage = f.d.message;
-      if (f.d.message.senderId !== this._userId) next.unreadCount = Math.min(99, s.unreadCount + 1);
-    }
+    if (f.e === "message.new") next.lastMessage = f.d.message;
     if (f.e === "conversation.updated") {
       if (f.d.changes?.name !== undefined) next.name = f.d.changes.name;
       if (f.d.changes?.metadata !== undefined) next.metadata = f.d.changes.metadata;
@@ -412,23 +512,106 @@ export class Chat {
     this.notifySummaries();
   }
 
-  /** Internal: the user read a conversation up to `seq`; clear its badge in conversations.watch(). */
+  /** Internal: the user read a conversation up to `seq` (here or on another device). */
   noteRead(cid: string, seq: number) {
+    this.tracker.ownRead(cid, seq);
     const s = this.summaries.get(cid);
     if (!s) return;
-    this.summaries.set(cid, { ...s, unreadCount: seq >= s.lastSeq ? 0 : s.unreadCount, lastReadSeq: Math.max(s.lastReadSeq, seq) });
+    this.summaries.set(cid, { ...s, lastReadSeq: Math.max(s.lastReadSeq, seq) });
     this.notifySummaries();
   }
 
+  /** Internal: a message reached this conversation (livestreams you only watch have no unread count). */
+  trackMessage(cid: string, seq: number, m: { id: string; senderId: string; text: string | null; attachments?: unknown[]; createdAt?: string } | undefined) {
+    if (!m || this.live.has(cid)) return;
+    const type = m.text == null && m.attachments?.length ? "attachment" : "text";
+    this.tracker.message({ conversationId: cid, id: m.id, seq, senderId: m.senderId, type, text: m.text, createdAt: m.createdAt ?? null });
+  }
+
+  /** A message.deleted event carries the message id, not its seq: find the seq locally, or skip (the next full sync fixes it). */
+  private trackDeleted(cid: string, messageId: string) {
+    const last = this.summaries.get(cid)?.lastMessage;
+    const preview = this.tracker.get().byConversation[cid]?.preview;
+    const seq = last?.id === messageId ? last.seq : preview?.messageId === messageId ? preview.seq : null;
+    if (seq != null) this.tracker.deleted(cid, seq);
+  }
+
+  /** Internal: counts may be missing events (a conversation resync jumped ahead): ask for a full sync. */
+  scheduleBaseline() {
+    this.wantBaseline = true;
+    if (this.baselineTimer || !this.transport.isOpen) return; // not open: the next hello's sync is the full one
+    this.baselineTimer = setTimeout(() => {
+      this.baselineTimer = null;
+      // Not open: the next hello's sync is a full one. Already done by another sync: nothing to do.
+      if (this.transport.isOpen && this.wantBaseline) void this.runSync().catch(() => {});
+    }, 500);
+  }
+
+  private loadUnread(): Promise<void> {
+    if (!this._userId) return Promise.resolve();
+    return (this.unreadLoad ??= (async () => {
+      const before = this.tracker.get();
+      const raw = await this.persistence.get(this.key("unread")).catch(() => null);
+      // Live data arrived while reading: it is newer than any snapshot.
+      if (!raw || this.tracker.get() !== before) return;
+      try {
+        this.tracker.fromSnapshot(JSON.parse(raw));
+        this.wantBaseline = true; // a snapshot is only a display cache until a full sync confirms it
+      } catch {
+        /* corrupt snapshot: ignore */
+      }
+    })());
+  }
+
+  private scheduleSnapshot() {
+    if (this.snapshotTimer || !this._userId || this.transport.state === "disconnected") return;
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = null;
+      if (!this._userId) return;
+      void Promise.resolve(this.persistence.set(this.key("unread"), JSON.stringify(this.tracker.toSnapshot()))).catch(() => {});
+    }, 1_000);
+  }
+
+  private cancelSnapshot() {
+    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = null;
+  }
+
+  /** A summary with the tracker's count (the server's unreadCount in a summary is only an input). */
+  private withUnread(s: ConversationSummary, byId: Record<string, UnreadConversation>): ConversationSummary {
+    const u = byId[s.id];
+    return { ...s, unreadCount: u?.count ?? 0, muted: u?.muted ?? s.muted };
+  }
+
+  /** Feeds REST summaries to the tracker (they also carry lastReadSeq and muted). */
+  private trackSummaries(list: ConversationSummary[]) {
+    for (const s of list) {
+      const m = s.lastMessage;
+      const lastMessage =
+        m && m.id != null && m.seq != null
+          ? { id: m.id, seq: m.seq, senderId: m.senderId, type: m.text == null && m.attachments?.length ? "attachment" : "text", text: m.text, createdAt: m.createdAt }
+          : null;
+      this.tracker.syncRow({ id: s.id, lastSeq: s.lastSeq, unreadCount: s.unreadCount, lastReadSeq: s.lastReadSeq, muted: s.muted, lastMessage });
+    }
+  }
+
+  /** At most one list per microtask: an event and the unread change it causes give one callback. */
   private notifySummaries() {
-    if (!this.summaryWatchers.size) return;
-    const list = [...this.summaries.values()].sort((a, b) => (a.lastActivityAt < b.lastActivityAt ? 1 : -1));
-    for (const cb of this.summaryWatchers) cb(list);
+    if (!this.summaryWatchers.size || this.summaryNotify) return;
+    this.summaryNotify = true;
+    queueMicrotask(() => {
+      this.summaryNotify = false;
+      if (!this.summaryWatchers.size) return;
+      const byId = this.tracker.get().byConversation;
+      const list = [...this.summaries.values()].map((s) => this.withUnread(s, byId)).sort((a, b) => (a.lastActivityAt < b.lastActivityAt ? 1 : -1));
+      for (const cb of [...this.summaryWatchers]) cb(list);
+    });
   }
 
   private async refreshSummaries() {
     if (!this.summaryWatchers.size) return;
     const page = await this.rest.request<Page<ConversationSummary>>("GET", "/v1/conversations", { query: { limit: 100 } });
+    this.trackSummaries(page.data);
     this.summaries.clear();
     for (const s of page.data) this.summaries.set(s.id, s);
     this.notifySummaries();
@@ -443,6 +626,7 @@ export class Chat {
 
   dropConversation(id: string) {
     this.convs.delete(id);
+    this.tracker.removed(id);
     this.summaries.delete(id);
     this.notifySummaries();
   }
@@ -466,7 +650,6 @@ export class Chat {
           path`/v1/conversations/${c.id}/members`,
         );
         conv.members = members.data.map((m) => ({ userId: m.userId, role: m.role, lastReadSeq: m.lastReadSeq, lastDeliveredSeq: m.lastDeliveredSeq }));
-        conv.unreadCount = this.summaries.get(c.id)?.unreadCount ?? 0;
         if (this.transport.isOpen) await conv.catchUp().catch(() => {});
         return conv;
       } catch (err) {
@@ -497,8 +680,10 @@ export class Chat {
     },
     list: async (opts: { limit?: number; cursor?: string } = {}): Promise<Page<ConversationSummary>> => {
       const page = await this.rest.request<Page<ConversationSummary>>("GET", "/v1/conversations", { query: { limit: opts.limit, cursor: opts.cursor } });
+      this.trackSummaries(page.data);
       for (const s of page.data) this.summaries.set(s.id, s);
-      return page;
+      const byId = this.tracker.get().byConversation;
+      return { ...page, data: page.data.map((s) => this.withUnread(s, byId)) };
     },
     /** Live list sorted by activity; updated by events and sync. */
     watch: (cb: (list: ConversationSummary[]) => void): Unsubscribe => {

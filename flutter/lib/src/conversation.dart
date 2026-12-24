@@ -19,7 +19,8 @@ class Conversation {
   String? name;
   Json metadata;
   List<Member> members;
-  int unreadCount = 0;
+  /// Unread messages here, from the shared tracker (capped at 99).
+  int get unreadCount => _chat.tracker.get().byConversation[id]?.count ?? 0;
   bool muted;
 
   /// Last contiguous event applied.
@@ -160,7 +161,7 @@ class Conversation {
   Future<void> markRead([int? seq]) async {
     final target = seq ?? _latestSeq();
     if (target == 0) return;
-    unreadCount = 0;
+    _chat.tracker.ownRead(id, target);
     if (_chat.transport.isOpen) {
       await _chat.transport.request('read', {'cid': id, 'seq': target});
     } else {
@@ -231,8 +232,8 @@ class Conversation {
       case 'message.new':
         final m = Message.fromJson(Json.from(d['message'] as Map));
         messages.upsert(m);
+        if (m.id != null) _chat.tracker.message(trackerInput(id, m.id!, seq, m));
         if (m.senderId != _chat.userId) {
-          unreadCount++;
           _chat.receipts.delivered(id, seq);
           _clearTyping(m.senderId);
         }
@@ -242,6 +243,8 @@ class Conversation {
         messages.upsert(m);
         _events.add(MessageUpdated(messages.get(m.id!) ?? m));
       case 'message.deleted':
+        final s = messages.get(d['id'] as String)?.seq;
+        if (s != null) _chat.tracker.deleted(id, s);
         messages.patch(d['id'] as String, _deleted(d['deletedAt'] as String?));
         final m = messages.get(d['id'] as String);
         if (m != null) _events.add(MessageDeleted(m));
@@ -311,6 +314,8 @@ class Conversation {
     await loadLatest();
     _held = _held.where((h) => h.$1 > lastSeq).toList();
     _gapFailures = 0;
+    // Events between the old and the new lastSeq were skipped: their messages were never counted.
+    _chat.scheduleBaseline();
   }
 
   void onReceipt(Json r) {

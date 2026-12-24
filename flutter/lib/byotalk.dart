@@ -7,4 +7,6 @@ export 'src/models.dart';
 export 'src/store.dart' show MessageStore;
 export 'src/rest.dart' show TokenProvider;
 export 'src/transport.dart' show SocketConnector;
+export 'src/unread.dart'
+    show UnreadPreviewMode, UnreadPreview, ConversationUnread, UnreadState, formatBadge, sanitizePreview, unreadCap;
 export 'src/util.dart' show ChatException, Persistence, MemoryPersistence, backoffDelay, uuidV4;

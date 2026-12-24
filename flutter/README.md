@@ -122,6 +122,10 @@ On sign-out call `await chat.clearLocalData()` then `await chat.disconnect()`, a
 
 Reconnects use full-jitter exponential backoff (0.5 s base, 30 s cap). After every `hello` the SDK runs `sync`, catches up open conversations by `seq` (holding live events that arrive meanwhile, reloading on `resync_required`), and flushes the outbox.
 
+## Unread counts
+
+`chat.unread` (current `UnreadState`) and `chat.unreadUpdates()` (stream) cover all conversations; `conversation.unreadCount` reads the same tracker. Capped at 99; `formatBadge()` makes badge text; `unreadPreview:` picks `sender` (default), `full` or `none`. Count parity with the TypeScript SDK only: no notifier and no push registration. Behaviour: `docs/unread.md`.
+
 ## Not included
 
 - Voice and video calls: use the web or React Native SDK (`npm i byotalk`).

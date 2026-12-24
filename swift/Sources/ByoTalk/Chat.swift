@@ -7,6 +7,8 @@ private struct SyncResult: Decodable {
         let id: String
         let lastSeq: Int
         let unreadCount: Int
+        let lastReadSeq: Int?
+        let muted: Bool?
     }
 
     let conversations: [Item]
@@ -17,7 +19,7 @@ private struct SyncResult: Decodable {
 
 @MainActor
 public final class ByoTalkChat {
-    public nonisolated static let sdkVersion = "0.1.0"
+    public nonisolated static let sdkVersion = "0.2.0"
 
     /// `dev:<userId>`; accepted only by development environments with dev tokens enabled.
     public nonisolated static func devToken(_ userId: String) -> String {
@@ -30,6 +32,17 @@ public final class ByoTalkChat {
     let persistence: PersistenceAdapter
     private(set) lazy var outbox = Outbox(chat: self)
     private(set) lazy var receipts = ReceiptBatcher(chat: self)
+    private(set) lazy var tracker = UnreadTracker(
+        me: { [weak self] in self?.userId },
+        requestSync: { [weak self] in Task { @MainActor in self?.scheduleBaseline() } },
+        preview: unreadPreview
+    )
+    private let unreadPreview: UnreadPreviewMode
+    private var unreadWanted = false
+    /// Counts may be missing events: the next sync is a full one (set again when a full sync fails).
+    private var wantBaseline = false
+    private let unreadWatchers = Broadcaster<UnreadState>()
+    private var unreadUnsub: (() -> Void)?
     private let states = Broadcaster<ConnectionState>()
     private let errorStream = Broadcaster<ChatError>()
     private var convs: [String: Conversation] = [:]
@@ -49,8 +62,10 @@ public final class ByoTalkChat {
         token: TokenSource,
         baseURL: URL = URL(string: "https://api.byotalk.com")!,
         realtimeURL: URL = URL(string: "wss://rt.byotalk.com")!,
-        persistence: PersistenceAdapter = MemoryPersistence()
+        persistence: PersistenceAdapter = MemoryPersistence(),
+        unreadPreview: UnreadPreviewMode = .sender
     ) throws {
+        self.unreadPreview = unreadPreview
         if env.isEmpty { throw ChatError(code: "invalid_request", type: "invalid_request", message: "env is required") }
         if case .token(let t) = token {
             if t.isEmpty { throw ChatError(code: "invalid_request", type: "invalid_request", message: "token is required") }
@@ -109,13 +124,34 @@ public final class ByoTalkChat {
     }
 
     /// Deletes what this user left in persistence (unsent messages, sync cursor). Call on sign-out, before disconnect.
+    /// Unread counts across all conversations. Use `unread.totalUnmuted` for a badge. Starts a full sync on first use.
+    public var unread: UnreadState {
+        wantUnread()
+        return tracker.get()
+    }
+
+    /// Emits the current state, then every change. Counts only (no notifications are shown by the SDK).
+    public func unreadUpdates() -> AsyncStream<UnreadState> {
+        wantUnread()
+        return unreadWatchers.stream(.bufferingNewest(1), initial: tracker.get())
+    }
+
+    private func wantUnread() {
+        if unreadWanted { return }
+        unreadWanted = true
+        unreadUnsub = tracker.subscribe { [weak self] s in self?.unreadWatchers.yield(s) }
+        if transport.isOpen { Task { try? await runSync(full: true) } }
+    }
+
     public func clearLocalData() async {
+        tracker.clear()
         for k in ["outbox", "cursor"] { await persistence.delete(key(k)) }
     }
 
     /// Closes the socket; unsent messages stay in the outbox until the next connect.
     public func disconnect() {
         receipts.flush()
+        tracker.markStale()
         transport.stop()
         rejectConnect(ChatError.network("Disconnected"))
     }
@@ -136,13 +172,18 @@ public final class ByoTalkChat {
     private func afterHello() async {
         guard let hello = transport.hello else { return }
         let firstUser = userId != hello.userId
+        if let prev = userId, prev != hello.userId {
+            // Another user on the same client: drop the previous user's counts and previews, then a full sync.
+            tracker.clear()
+            wantBaseline = true
+        }
         userId = hello.userId
         if firstUser || syncCursor == nil {
             syncCursor = await persistence.get(key("cursor"))
             await outbox.load()
         }
         transport.setState(.syncing)
-        async let synced: Void = runSync()
+        async let synced: Void = runSync(full: unreadWanted)
         async let flushed: Void = outbox.flush()
         async let watched: Void = rewatchPresence()
         // A failed sync still leaves the socket up: serve live events and let the next hello retry.
@@ -156,13 +197,44 @@ public final class ByoTalkChat {
         for w in waiters { w.resume() }
     }
 
-    private func runSync() async throws {
-        let r = try await transport.request("sync", ["cursor": syncCursor.map { .string($0) } ?? .null], timeoutMs: 10_000).decode(SyncResult.self)
+    /// Internal: counts may be missing events (a conversation resync jumped ahead): ask for a full sync.
+    func scheduleBaseline() {
+        wantBaseline = true
+        guard transport.isOpen else { return } // the next hello's sync is the full one
+        Task { try? await runSync() }
+    }
+
+    private var syncTail: Task<Void, Never>?
+
+    /// Syncs run one at a time so an older reply never lands after a newer one.
+    private func runSync(full force: Bool = false) async throws {
+        let prev = syncTail
+        let run = Task { @MainActor in
+            _ = await prev?.value
+            try await self.doSync(full: force)
+        }
+        syncTail = Task { _ = try? await run.value }
+        try await run.value
+    }
+
+    private func doSync(full force: Bool) async throws {
+        let full = force || wantBaseline
+        wantBaseline = false
+        let cursor: JSON = full ? .null : (syncCursor.map { .string($0) } ?? .null)
+        let r: SyncResult
+        do {
+            r = try await transport.request("sync", ["cursor": cursor], timeoutMs: 10_000).decode(SyncResult.self)
+        } catch {
+            if full { wantBaseline = true }
+            throw error
+        }
+        let rows = r.conversations.map { UnreadSyncRow(id: $0.id, lastSeq: $0.lastSeq, unreadCount: $0.unreadCount, lastReadSeq: $0.lastReadSeq, muted: $0.muted, lastMessage: nil) }
+        if r.fullReload { tracker.fullReload(rows) } else { for row in rows { tracker.syncRow(row) } }
+        for id in r.removed { tracker.removed(id) }
         for c in r.conversations {
             summaries[c.id]?.lastSeq = c.lastSeq
             summaries[c.id]?.unreadCount = c.unreadCount
             if let conv = convs[c.id] {
-                conv.unreadCount = c.unreadCount
                 if c.lastSeq > conv.lastSeq { try? await conv.catchUp() }
             }
         }
@@ -180,11 +252,14 @@ public final class ByoTalkChat {
         case "event":
             guard let cid = f.cid, let seq = f.seq, let e = f.e else { return }
             let conv = convs[cid]
+            // An opened conversation feeds the tracker itself, in seq order after any catch-up.
             conv?.applyEvent(seq, e, d)
+            feedTracker(e, cid, seq, d, opened: conv != nil)
             updateSummary(e, cid, seq, d)
             if e == "conversation.created" && conv == nil { notifySummaries() }
         case "receipt":
             guard let cid = d["cid"]?.string, let user = d["userId"]?.string else { return }
+            if user == userId, let r = d["lastReadSeq"]?.int { tracker.ownRead(cid, r) }
             convs[cid]?.onReceipt(userId: user, lastReadSeq: d["lastReadSeq"]?.int, lastDeliveredSeq: d["lastDeliveredSeq"]?.int)
         case "typing":
             guard let cid = d["cid"]?.string, let user = d["userId"]?.string, let state = d["state"]?.string else { return }
@@ -196,6 +271,21 @@ public final class ByoTalkChat {
             if let cid = d["cid"]?.string, let conv = convs[cid] { Task { try? await conv.resync() } }
         case "resync_hint":
             Task { try? await runSync() }
+        default:
+            return
+        }
+    }
+
+    private func feedTracker(_ e: String, _ cid: String, _ seq: Int, _ d: JSON, opened: Bool) {
+        switch e {
+        case "message.new":
+            guard !opened, let m = try? d["message"]?.decode(Message.self), let mid = m.id else { return }
+            tracker.message(UnreadMessageInput(conversationId: cid, id: mid, seq: m.seq ?? seq, senderId: m.senderId, type: (m.text == nil && !m.attachments.isEmpty) ? "attachment" : "text", text: m.text, createdAt: m.createdAt))
+        case "message.deleted":
+            guard !opened, d["id"]?.string != nil, let ms = d["seq"]?.int else { return }
+            tracker.deleted(cid, ms)
+        case "member.removed":
+            if d["userId"]?.string == userId { tracker.removed(cid) }
         default:
             return
         }
@@ -253,6 +343,7 @@ public final class ByoTalkChat {
     }
 
     func dropConversation(_ id: String) {
+        tracker.removed(id)
         convs[id] = nil
         summaries[id] = nil
         notifySummaries()
@@ -276,7 +367,6 @@ public final class ByoTalkChat {
                 if let lastReadSeq = c.lastReadSeq, let me = conv.members.firstIndex(where: { $0.userId == userId }) {
                     conv.members[me].lastReadSeq = max(conv.members[me].lastReadSeq ?? 0, lastReadSeq)
                 }
-                conv.unreadCount = summaries[c.id]?.unreadCount ?? 0
                 if transport.isOpen { try? await conv.catchUp() }
                 return conv
             } catch {

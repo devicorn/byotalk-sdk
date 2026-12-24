@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- `chat.unread`: one source of truth for unread counts. `get()`, `subscribe(cb)` and `watch(cb)` give `{ total, totalUnmuted, conversations, byConversation, latest, capped, stale }`. Counts are capped at 99, never count your own messages, ignore replays and late receipts (every input is guarded by `seq`), and follow mute. The first `watch` runs one baseline sync; after a reconnect a watched badge is confirmed again.
+- `conversation.on("unread")` and `ChatOptions.unread = { preview: "full" | "sender" | "none", persistPreview }`. The default preview is `sender` (no message text).
+- Counts are cached in persistence as a display cache only (`stale` until the server confirms).
+- `formatBadge`, `sanitizePreview`, `UNREAD_CAP` exports.
+- Shared behaviour vectors in `test/vectors/unread.json` for all SDK ports. See `docs/unread.md`.
+- Native: Swift, Kotlin and Dart get unread count parity (`chat.unread`, `conversation.unreadCount`, `formatBadge`, same vectors). No notifier and no push registration on native.
+
+### Fixed
+
+- A full sync now drops conversations the server no longer lists.
+- A stale sync reply can no longer bring back a count after a local read.
+
 ## 0.3.1
 
 ### Fixed

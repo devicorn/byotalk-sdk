@@ -142,6 +142,24 @@ describe("Chat sync", () => {
     expect(conv.unreadCount).toBe(1);
   });
 
+  it("keeps the count across a second sync that replays the same events", async () => {
+    const chat = newChat();
+    const conv = new Conversation(chat, { id: "c_1", type: "group", name: null, lastSeq: 0 } as never);
+    (chat as unknown as Internals).convs.set("c_1", conv);
+    const req = vi
+      .spyOn(chat.transport, "request")
+      .mockResolvedValue({ conversations: [{ id: "c_1", lastSeq: 2, unreadCount: 2 }], removed: [], cursor: "x", fullReload: false } as never);
+    vi.spyOn(chat.rest, "request").mockResolvedValue({ data: [ev(1), ev(2)], hasMore: false } as never);
+    await (chat as unknown as Internals).runSync();
+    conv.applyEvent(2, "message.new", { message: ev(2).message }); // a live duplicate after the catch-up
+    await (chat as unknown as Internals).runSync();
+    await flush();
+    expect(req.mock.calls.map((c) => (c[1] as { cursor: unknown }).cursor)).toEqual([null, "x"]); // no cursor yet, then the reply's cursor
+    expect(conv.lastSeq).toBe(2);
+    expect(conv.unreadCount).toBe(2);
+    expect(chat.unread.get().total).toBe(2);
+  });
+
   it("stays out of 'connected' when the socket dropped during the sync", async () => {
     const chat = newChat();
     const i = chat as unknown as Internals & Record<string, unknown>;

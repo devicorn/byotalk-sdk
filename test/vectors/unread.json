@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "preview": "full",
+  "cases": [
+    {
+      "name": "live messages count, own message does not",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"me"},
+        {"op":"message","cid":"c1","id":"m3","seq":3,"sender":"bob"}
+      ],
+      "expect": {"total":2,"totalUnmuted":2,"capped":false,"byConversation":{"c1":{"count":2,"lastSeq":3,"lastReadSeq":0}},"latestSeq":3,"syncRequests":0}
+    },
+    {
+      "name": "replay after reconnect does not double count",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"bob"}
+      ],
+      "expect": {"total":2,"totalUnmuted":2,"capped":false,"byConversation":{"c1":{"count":2,"lastSeq":2,"lastReadSeq":0}},"latestSeq":2,"syncRequests":0}
+    },
+    {
+      "name": "sync reply racing a live frame keeps both",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m6","seq":6,"sender":"bob"},
+        {"op":"syncRow","id":"c1","lastSeq":5,"unreadCount":3}
+      ],
+      "expect": {"total":4,"totalUnmuted":4,"capped":false,"byConversation":{"c1":{"count":4,"lastSeq":6,"lastReadSeq":0}},"latestSeq":6,"syncRequests":0}
+    },
+    {
+      "name": "sync reply that already includes the live frame does not double count",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m6","seq":6,"sender":"bob"},
+        {"op":"syncRow","id":"c1","lastSeq":6,"unreadCount":4}
+      ],
+      "expect": {"total":4,"totalUnmuted":4,"capped":false,"byConversation":{"c1":{"count":4,"lastSeq":6,"lastReadSeq":0}},"latestSeq":6,"syncRequests":0}
+    },
+    {
+      "name": "held events during catch-up: sync first, then older frame ignored",
+      "me": "me",
+      "steps": [
+        {"op":"syncRow","id":"c1","lastSeq":5,"unreadCount":2},
+        {"op":"message","cid":"c1","id":"m4","seq":4,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m5","seq":5,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m6","seq":6,"sender":"bob"}
+      ],
+      "expect": {"total":3,"totalUnmuted":3,"capped":false,"byConversation":{"c1":{"count":3,"lastSeq":6,"lastReadSeq":0}},"latestSeq":6,"syncRequests":0}
+    },
+    {
+      "name": "own read to latest clears the count",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":2}
+      ],
+      "expect": {"total":0,"totalUnmuted":0,"capped":false,"byConversation":{"c1":{"count":0,"lastSeq":2,"lastReadSeq":2}},"latestSeq":null,"syncRequests":0}
+    },
+    {
+      "name": "late own receipt older than a new message does not wipe it",
+      "me": "me",
+      "steps": [
+        {"op":"syncRow","id":"c1","lastSeq":0,"unreadCount":0},
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m3","seq":3,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":2}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":3,"lastReadSeq":2}},"latestSeq":3,"syncRequests":0}
+    },
+    {
+      "name": "receipt with a gap in knowledge asks for a sync and keeps the count",
+      "me": "me",
+      "steps": [
+        {"op":"syncRow","id":"c1","lastSeq":10,"unreadCount":5},
+        {"op":"message","cid":"c1","id":"m11","seq":11,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":8}
+      ],
+      "expect": {"total":6,"totalUnmuted":6,"capped":false,"byConversation":{"c1":{"count":6,"lastSeq":11,"lastReadSeq":8}},"latestSeq":11,"syncRequests":1}
+    },
+    {
+      "name": "gap sync requests are deduped until a sync row arrives",
+      "me": "me",
+      "steps": [
+        {"op":"syncRow","id":"c1","lastSeq":10,"unreadCount":5},
+        {"op":"message","cid":"c1","id":"m11","seq":11,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":8},
+        {"op":"ownRead","cid":"c1","seq":9}
+      ],
+      "expect": {"total":6,"totalUnmuted":6,"capped":false,"byConversation":{"c1":{"count":6,"lastSeq":11,"lastReadSeq":9}},"latestSeq":11,"syncRequests":1}
+    },
+    {
+      "name": "local markRead then the same receipt is idempotent",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":2},
+        {"op":"message","cid":"c1","id":"m3","seq":3,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":2}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":3,"lastReadSeq":2}},"latestSeq":3,"syncRequests":0}
+    },
+    {
+      "name": "count caps at 99",
+      "me": "me",
+      "repeat": {"op":"message","cid":"c1","sender":"bob","from":1,"to":150},
+      "steps": [],
+      "expect": {"total":99,"totalUnmuted":99,"capped":true,"byConversation":{"c1":{"count":99,"lastSeq":150,"lastReadSeq":0}},"latestSeq":150,"syncRequests":0}
+    },
+    {
+      "name": "delete of an unread message lowers the count",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c1","id":"m2","seq":2,"sender":"bob"},
+        {"op":"deleted","cid":"c1","seq":2}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":2,"lastReadSeq":0}},"latestSeq":null,"syncRequests":0}
+    },
+    {
+      "name": "delete of an unknown or read message changes nothing",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"ownRead","cid":"c1","seq":1},
+        {"op":"deleted","cid":"c1","seq":1},
+        {"op":"deleted","cid":"c1","seq":9}
+      ],
+      "expect": {"total":0,"totalUnmuted":0,"capped":false,"byConversation":{"c1":{"count":0,"lastSeq":1,"lastReadSeq":1}},"latestSeq":null,"syncRequests":0}
+    },
+    {
+      "name": "removed conversation leaves the totals",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c2","id":"n1","seq":1,"sender":"bob"},
+        {"op":"removed","cid":"c1"}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c2":{"count":1,"lastSeq":1,"lastReadSeq":0}},"latestSeq":1,"syncRequests":0}
+    },
+    {
+      "name": "mute changes totalUnmuted and latest, not total",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c2","id":"n1","seq":1,"sender":"bob"},
+        {"op":"muted","cid":"c2","muted":true}
+      ],
+      "expect": {"total":2,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":1,"lastReadSeq":0},"c2":{"count":1,"lastSeq":1,"lastReadSeq":0}},"latestSeq":1,"latestConversation":"c1","syncRequests":0}
+    },
+    {
+      "name": "full reload drops conversations the server no longer lists",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob"},
+        {"op":"message","cid":"c2","id":"n1","seq":1,"sender":"bob"},
+        {"op":"fullReload","rows":[{"id":"c2","lastSeq":4,"unreadCount":3,"muted":false}]}
+      ],
+      "expect": {"total":3,"totalUnmuted":3,"capped":false,"byConversation":{"c2":{"count":3,"lastSeq":4,"lastReadSeq":0}},"latestSeq":1,"syncRequests":0}
+    },
+    {
+      "name": "sync row without muted keeps the known mute flag",
+      "me": "me",
+      "steps": [
+        {"op":"muted","cid":"c1","muted":true},
+        {"op":"syncRow","id":"c1","lastSeq":3,"unreadCount":3}
+      ],
+      "expect": {"total":3,"totalUnmuted":0,"capped":false,"byConversation":{"c1":{"count":3,"lastSeq":3,"lastReadSeq":0}},"latestSeq":null,"syncRequests":0}
+    },
+    {
+      "name": "preview text is sanitized",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob","text":"hi‮ evil\n\n\tline\u0007 x"}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":1,"lastReadSeq":0}},"latestSeq":1,"latestText":"hi evil line x","syncRequests":0}
+    },
+    {
+      "name": "preview strips bidi marks and C1 controls, keeps ZWJ, same whitespace in every port",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob","text":"a‎b‏c؜d\u0085e\u001cf﻿g h⁦i‍j"}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":1,"lastReadSeq":0}},"latestSeq":1,"latestText":"abcdef g hi‍j","syncRequests":0}
+    },
+    {
+      "name": "long emoji preview is cut at 120 code points",
+      "me": "me",
+      "steps": [
+        {"op":"message","cid":"c1","id":"m1","seq":1,"sender":"bob","textRepeat":{"unit":"😀","times":200}}
+      ],
+      "expect": {"total":1,"totalUnmuted":1,"capped":false,"byConversation":{"c1":{"count":1,"lastSeq":1,"lastReadSeq":0}},"latestSeq":1,"latestTextCodePoints":121,"syncRequests":0}
+    }
+  ]
+}
