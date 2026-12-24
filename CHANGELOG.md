@@ -17,6 +17,8 @@
 
 - A full sync now drops conversations the server no longer lists.
 - A stale sync reply can no longer bring back a count after a local read.
+- `byotalk db migrate` for MySQL now checks that the TLS certificate belongs to the host, as the ByoTalk server already does. If you connect through a tunnel or an IP address that the certificate does not name, use `ssl-mode=REQUIRED` for that command.
+- `byotalk db migrate` works again with `ssl-mode=DISABLED` (local MySQL 8) on current `mysql2` versions.
 
 ## 0.3.1
 

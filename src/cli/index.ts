@@ -97,7 +97,9 @@ async function migrateMysql(url: string, schema: string, role: string | null, pa
     user: decodeURIComponent(u.username),
     password: decodeURIComponent(u.password),
     database,
-    ssl: sslMode === "DISABLED" ? undefined : { rejectUnauthorized: sslMode !== "REQUIRED" },
+    ssl: sslMode === "DISABLED" ? undefined : { rejectUnauthorized: sslMode !== "REQUIRED", verifyIdentity: sslMode !== "REQUIRED" },
+    // mysql2 refuses MySQL 8's password exchange without TLS unless told otherwise. ssl-mode=DISABLED is that choice.
+    allowPublicKeyRetrieval: sslMode === "DISABLED",
   });
   try {
     for (const sql of mysqlStatements(schema)) await c.query(sql);
