@@ -169,6 +169,7 @@ await agent.start();
 - Pauses, interruptions, several messages in a row, retries and duplicate events are handled for you.
 - `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.
 - `agent.handleWebhook(rawBody, headers)` answers chat from a serverless function.
+- [`examples/ai-support/`](examples/ai-support/) is a complete web app: chat, calls, customer context and a tool.
 - Node.js 22 or newer. The framework packages are optional; install only what you use.
 
 Tested with integration tests and fake providers. Not yet verified: real provider accounts, answer delay on real calls. Full guide: `/docs/ai` on the ByoTalk site.

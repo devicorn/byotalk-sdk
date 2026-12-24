@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Pedal Shop: your repairs</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/styles.css" />
+    <!-- byotalk/calls imports mediasoup-client; a bundler resolves it in real apps, here the server bundles it. -->
+    <script type="importmap">{ "imports": { "mediasoup-client": "/sdk/mediasoup-client.js" } }</script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <strong class="brand">Pedal Shop</strong>
+      <label class="who">Signed in as
+        <select id="customer">
+          <option value="ravi">Ravi</option>
+          <option value="maya">Maya</option>
+        </select>
+      </label>
+    </header>
+    <main>
+      <section class="repairs" aria-labelledby="repairs-title">
+        <h1 id="repairs-title">Your repairs</h1>
+        <ul id="repairs" aria-live="polite"></ul>
+        <p class="hours">Workshop open Monday to Saturday, 9 to 6</p>
+      </section>
+
+      <section class="chat" aria-label="Chat with Mia">
+        <header class="chat-head">
+          <div>
+            <strong>Mia</strong>
+            <span id="status">AI assistant</span>
+          </div>
+          <button id="call" class="call-btn" type="button" hidden>Call Mia</button>
+        </header>
+        <div id="call-bar" class="call-bar" hidden>
+          <span id="call-state" role="status"></span>
+          <button id="mute" type="button" aria-pressed="false">Mute</button>
+          <button id="hangup" type="button">Hang up</button>
+        </div>
+        <ol id="messages" class="messages" aria-live="polite"></ol>
+        <p id="error" class="error" role="alert" hidden></p>
+        <form id="composer">
+          <input id="text" name="text" aria-label="Message" placeholder="Ask about a repair, or book one" autocomplete="off" maxlength="2000" disabled />
+          <button type="submit" id="send" disabled>Send</button>
+        </form>
+      </section>
+    </main>
+    <div id="sound" hidden></div>
+  </body>
+</html>
