@@ -1,0 +1,387 @@
+// The public API of `byotalk/ai` (docs/20-AI.md §4): one AI user that answers messages and calls.
+import type { CallInfo, MediaGrant } from "../calls/types.js";
+import { AuthManager } from "../core/auth.js";
+import type { ServerMessage } from "../core/conversation.js";
+import { RestClient } from "../core/rest.js";
+import { Transport, type WebSocketCtor } from "../core/transport.js";
+import { Emitter, path } from "../core/util.js";
+import { SDK_VERSION } from "../core/version.js";
+import type { ChatServer } from "../server/index.js";
+import { resolveLLM } from "./brain.js";
+import { CallLink } from "./call.js";
+import { ChatEngine, type ChatOptions, PAUSED } from "./chat.js";
+import { cleanName, type ContextSource, Mind } from "./mind.js";
+import { resolveSTT, resolveTTS } from "./speech.js";
+import type { VoiceDetector } from "./turns.js";
+import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
+import type { TranscriptEntry } from "./voice.js";
+
+export interface CallOptions {
+  /** Also answer calls in group conversations. The agent speaks there only when somebody says its name. Default false. */
+  groups?: boolean;
+  /** More calls than this are left to other processes. Default 20. */
+  maxConcurrent?: number;
+  /** Replaces the built-in detection of speech, for example with a neural model. */
+  detector?: () => VoiceDetector;
+}
+
+export interface AgentOptions {
+  /** The `ChatServer` of your backend. The agent needs its secret key, so it must run on a server. */
+  server: ChatServer;
+  /** The user the agent speaks as. Created if it does not exist. */
+  userId: string;
+  /** Shown to users, and the name the agent answers to in groups. Default: the name of the existing user. */
+  name?: string;
+  imageUrl?: string;
+  /** Any model: LangChain, LangGraph, Vercel AI SDK, an OpenAI-compatible endpoint, or a function. */
+  llm: LLM;
+  /** Speech recognition. Calls need `stt` and `tts`. */
+  stt?: STT;
+  tts?: TTS;
+  /** The voices people can choose from in the portal. */
+  voices?: Voice[];
+  /** What the agent is for and how it behaves. Rules set in the portal have priority. */
+  instructions?: string;
+  /** What the agent should know right now, computed for every answer: plan, orders, open tickets. */
+  context?: ContextSource;
+  /** What the agent can do. Not for LangGraph graphs and LangChain agents, which have their own tools. */
+  tools?: AgentTool[];
+  /** Defaults for settings the portal leaves empty. */
+  settings?: Partial<AgentSettings>;
+  chat?: ChatOptions;
+  calls?: CallOptions;
+  /** Needed with a self-hosted server. Default `wss://rt.byotalk.com`. */
+  realtimeUrl?: string;
+  WebSocket?: WebSocketCtor;
+}
+
+export interface EndedCall {
+  callId: string;
+  conversationId: string;
+  user: AgentUser;
+  transcript: TranscriptEntry[];
+}
+
+export interface AgentEvents {
+  /** A provider, a tool or the connection failed. The agent carries on. */
+  error: (e: AgentError) => void;
+  call_started: (c: { callId: string; conversationId: string; user: AgentUser }) => void;
+  call_ended: (c: EndedCall) => void;
+}
+
+const API = "https://api.byotalk.com";
+const REALTIME = "wss://rt.byotalk.com";
+const HEARTBEAT_MS = 60_000;
+const CALL_HISTORY = 20;
+const CALL_CLAIM_SECONDS = 600;
+
+export class ByotalkAgent {
+  private readonly emitter = new Emitter();
+  private readonly mind: Mind;
+  private readonly chat: ChatEngine;
+  private readonly stt: SpeechToText | null;
+  private readonly tts: TextToSpeech | null;
+  private readonly llmName: string;
+  private readonly auth: AuthManager;
+  private readonly WS: WebSocketCtor | undefined;
+  private readonly links = new Map<string, CallLink>();
+  /** Calls already looked at: every change of a call arrives as a new event. */
+  private readonly considered = new Set<string>();
+  private name: string;
+  private rest: RestClient | null = null;
+  private transport: Transport | null = null;
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private starting: Promise<void> | null = null;
+  private wasOpen = false;
+  private registeredAt = 0;
+  private registering: Promise<unknown> | null = null;
+  private stopping = false;
+
+  constructor(private readonly o: AgentOptions) {
+    const invalid = (message: string) => new AgentError("invalid_config", message);
+    if (typeof (o.server as Partial<ChatServer> | undefined)?.createToken !== "function") throw invalid("`server` must be a ChatServer from byotalk/server");
+    if (!o.userId) throw invalid("`userId` is missing");
+    if (!!o.stt !== !!o.tts) throw invalid("Calls need both `stt` and `tts`");
+    if (!o.realtimeUrl && o.server.baseUrl !== API) throw invalid("`realtimeUrl` is needed when the ChatServer has its own `baseUrl`");
+    const brain = resolveLLM(o.llm);
+    if (o.tools?.length && !brain.tools) throw invalid("This model runs its own tools. Add your tools to the graph or agent instead of `tools`");
+    this.llmName = brain.name;
+    this.stt = o.stt ? resolveSTT(o.stt) : null;
+    this.tts = o.tts ? resolveTTS(o.tts) : null;
+    this.WS = o.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
+    this.name = o.name ?? o.userId;
+    this.auth = new AuthManager(async () => o.server.createToken(o.userId, { expiresIn: 3600 }));
+    const onError = (e: AgentError) => this.report(e);
+    const name = () => cleanName(this.name, o.userId);
+    this.mind = new Mind({
+      server: o.server,
+      agentId: o.userId,
+      name,
+      brain,
+      tools: o.tools ?? [],
+      instructions: o.instructions ?? "",
+      context: o.context,
+      settings: o.settings ?? {},
+      voices: new Set((o.voices ?? []).map((v) => v.id)),
+      onError,
+    });
+    this.chat = new ChatEngine({
+      groups: o.chat?.groups ?? "mention",
+      collectMs: o.chat?.collectMs ?? 1_000,
+      historyLimit: Math.min(100, Math.max(1, o.chat?.historyLimit ?? 30)),
+      catchUpMinutes: o.chat?.catchUpMinutes ?? 5,
+      server: o.server,
+      agentId: o.userId,
+      name,
+      mind: this.mind,
+      typing: (cid, typing) => this.transport?.send("typing", { cid, state: typing ? "start" : "stop" }),
+      markRead: async (cid, seq, env) => {
+        const rest = this.rest ?? (env ? new RestClient(o.server.baseUrl, env, this.auth) : null);
+        await rest?.request("POST", path`/v1/conversations/${cid}/read`, { body: { seq }, idempotent: true });
+      },
+      onError,
+    });
+  }
+
+  on<E extends keyof AgentEvents>(event: E, cb: AgentEvents[E]): () => void {
+    return this.emitter.on(event, cb as (...a: unknown[]) => void);
+  }
+
+  /** Connects and begins to answer. Fails when the setup is wrong; later problems go to `on("error")`. */
+  start(): Promise<void> {
+    this.starting ??= this.connect().catch(async (e: unknown) => {
+      this.disconnect();
+      this.starting = null;
+      throw e;
+    });
+    return this.starting;
+  }
+
+  /** Stops answering. Chat answers and calls in progress get up to `graceMs` to finish. Then create a new agent to start again. */
+  async stop(o: { graceMs?: number } = {}): Promise<void> {
+    const graceMs = o.graceMs ?? 10_000;
+    await this.starting?.catch(() => {});
+    const links = [...this.links.values()];
+    this.considered.clear();
+    this.stopping = true;
+    let timer!: ReturnType<typeof setTimeout>;
+    const late = new Promise<void>((r) => (timer = setTimeout(r, graceMs)));
+    await Promise.all([this.chat.stop(graceMs), Promise.race([Promise.all(links.map((l) => l.done)), late])]);
+    clearTimeout(timer);
+    await Promise.all([...this.links.values()].map((l) => l.hangUp()));
+    this.disconnect();
+  }
+
+  /** A person takes over this conversation: the agent stops answering until `resume`. */
+  pause(conversationId: string): Promise<void> {
+    return this.chat.pause(conversationId, true);
+  }
+
+  resume(conversationId: string): Promise<void> {
+    return this.chat.pause(conversationId, false);
+  }
+
+  /**
+   * Answers chat from a ByoTalk webhook, without `start()`: for serverless functions. Resolves after the answer
+   * was sent. Other events are ignored. Calls need a running process and `start()`.
+   */
+  async handleWebhook(rawBody: string | Uint8Array, headers: Parameters<ChatServer["webhooks"]["verify"]>[1]): Promise<void> {
+    const event = this.o.server.webhooks.verify(rawBody as string, headers);
+    if (event.type !== "message.created") return;
+    const { conversationId, message } = event.data as { conversationId: string; message: ServerMessage };
+    if (message.senderId === this.o.userId) return;
+    // Without a heartbeat, the portal shows the agent as online while messages arrive.
+    if (!this.transport && Date.now() - this.registeredAt > HEARTBEAT_MS) {
+      this.registering ??= (async () => {
+        if (!this.registeredAt) await this.ensureUser();
+        await this.register();
+      })().finally(() => (this.registering = null));
+      await this.registering;
+    }
+    await this.chat.handle(conversationId, message, event.env);
+  }
+
+  // ---------------------------------------------------------------- connection
+
+  private async connect(): Promise<void> {
+    const { server, userId } = this.o;
+    if (this.stopping) throw new AgentError("invalid_config", "This agent was stopped. Create a new one");
+    if (!this.WS) throw new AgentError("invalid_config", "This runtime has no WebSocket. Use Node.js 22 or newer, or pass `WebSocket`");
+    await this.ensureUser();
+    const { env } = await this.register();
+    const auth = this.auth;
+    this.rest = new RestClient(server.baseUrl, env, auth);
+    const transport = new Transport({ realtimeUrl: this.o.realtimeUrl ?? REALTIME, env, sdk: `byotalk-ai/${SDK_VERSION}`, auth, WebSocket: this.WS });
+    this.transport = transport;
+    transport.on("frame", (f: { t: string; e?: string; cid?: string; d?: Record<string, unknown> }) => this.onFrame(f));
+    await new Promise<void>((resolve, reject) => {
+      transport.on("hello", () => {
+        this.wasOpen = true;
+        resolve();
+        void this.catchUp();
+      });
+      transport.on("state", (s: string) => {
+        if (s !== "failed") return;
+        const e = new AgentError("internal", `The connection to ByoTalk was refused for the user "${userId}"`);
+        if (this.wasOpen) this.report(e);
+        else reject(e);
+      });
+      transport.start();
+    });
+    this.heartbeat = setInterval(() => {
+      if (transport.isOpen) void this.register().catch((e: unknown) => this.report(new AgentError("internal", "The agent could not report that it is online", { cause: e })));
+    }, HEARTBEAT_MS);
+  }
+
+  private disconnect(): void {
+    if (this.heartbeat) clearInterval(this.heartbeat);
+    this.heartbeat = null;
+    this.transport?.stop();
+    this.transport = null;
+  }
+
+  private async ensureUser(): Promise<void> {
+    const { server, userId, name, imageUrl } = this.o;
+    let user: { name: string | null } | null = null;
+    try {
+      user = await server.users.get(userId);
+    } catch (e) {
+      if ((e as { status?: number }).status !== 404) throw e;
+    }
+    if (!user || name !== undefined || imageUrl !== undefined) {
+      user = await server.users.upsert({ id: userId, ...(name !== undefined || !user ? { name: name ?? userId } : {}), ...(imageUrl !== undefined ? { imageUrl } : {}) });
+    }
+    this.name = name ?? user?.name ?? userId;
+  }
+
+  /** Tells the portal that the agent runs, and with what. */
+  private async register(): Promise<{ env: string }> {
+    const { server, userId, voices } = this.o;
+    try {
+      const r = await server.request<{ env: string; settings: Partial<AgentSettings> }>("POST", `/v1/ai/agents/${encodeURIComponent(userId)}/register`, {
+        llm: this.llmName.slice(0, 200),
+        ...(this.stt && this.tts ? { stt: this.stt.name.slice(0, 200), tts: this.tts.name.slice(0, 200) } : {}),
+        chat: true,
+        calls: !!this.stt,
+        ...(voices?.length ? { voices: voices.slice(0, 300) } : {}),
+      });
+      this.mind.usePortal(r.settings);
+      this.registeredAt = Date.now();
+      return r;
+    } catch (e) {
+      if ((e as { status?: number }).status === 404) throw new AgentError("unsupported_server", "This ByoTalk server does not support AI agents yet. Update the server", { cause: e });
+      throw e;
+    }
+  }
+
+  private async catchUp(): Promise<void> {
+    try {
+      await Promise.all([
+        this.chat.catchUp(),
+        this.rest!.request<{ data: CallInfo[] }>("GET", "/v1/calls", { query: { live: "true", limit: 20 } }).then((r) => r.data.forEach((c) => this.onCall(c))),
+      ]);
+    } catch (e) {
+      this.report(new AgentError("internal", "Messages and calls from before the connection could not be loaded", { cause: e }));
+    }
+  }
+
+  private onFrame(f: { t: string; e?: string; cid?: string; d?: Record<string, unknown> }): void {
+    const d = f.d ?? {};
+    if (f.t === "event" && f.e === "message.new" && f.cid) this.chat.onMessage(f.cid, d["message"] as ServerMessage);
+    else if (f.t === "typing") this.chat.onTyping(String(d["cid"]), String(d["userId"]), d["state"] === "start");
+    else if (f.t === "call" && d["call"]) this.onCall(d["call"] as CallInfo);
+  }
+
+  // ---------------------------------------------------------------- calls
+
+  private onCall(call: CallInfo): void {
+    if (call.status === "ended") {
+      this.considered.delete(call.id);
+      this.links.get(call.id)?.end();
+      return;
+    }
+    if (this.stopping || this.considered.has(call.id)) return;
+    if (call.participants.find((p) => p.userId === this.o.userId)?.state !== "ringing") return;
+    this.considered.add(call.id);
+    void this.answer(call).catch((e: unknown) => {
+      this.report(e instanceof AgentError ? e : new AgentError("call_failed", "A call could not be answered", { cause: e }));
+    });
+  }
+
+  private async answer(call: CallInfo): Promise<void> {
+    const { server, userId, calls = {} } = this.o;
+    const { stt, tts, mind } = this;
+    const rest = this.rest!;
+    const callPath = (action: string) => path`/v1/calls/${call.id}/` + action;
+    const [settings, conversation, fromAgent] = await Promise.all([mind.settings(), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]);
+    const group = conversation.type !== "direct";
+    // Handed over to a person, who may be signed in as this user: let it ring.
+    if (conversation.metadata?.[PAUSED] === true) return;
+    if (!stt || !tts || !settings.callsEnabled || fromAgent || (group && !calls.groups)) {
+      await rest.request("POST", callPath("decline"), { idempotent: true });
+      return;
+    }
+    if (this.links.size >= (calls.maxConcurrent ?? 20)) {
+      this.considered.delete(call.id);
+      return;
+    }
+    const { claimed } = await server.request<{ claimed: boolean }>("POST", `/v1/ai/agents/${encodeURIComponent(userId)}/claim`, { key: `call:${call.id}`, ttlSeconds: CALL_CLAIM_SECONDS });
+    // The call may have ended meanwhile.
+    if (!claimed || !this.considered.has(call.id) || this.stopping) return;
+
+    const [caller, history] = await Promise.all([mind.user(call.createdBy), this.chat.history(call.conversationId, group, CALL_HISTORY).catch(() => [])]);
+    const link: CallLink = new CallLink({
+      call,
+      WS: this.WS!,
+      agentId: userId,
+      name: cleanName(this.name, userId),
+      group,
+      caller,
+      history,
+      stt,
+      tts,
+      detector: calls.detector,
+      settings: () => mind.settings(),
+      think: (r) =>
+        mind.reply({
+          info: { channel: "voice", agentId: userId, conversationId: call.conversationId, callId: call.id, user: r.user },
+          group,
+          messages: r.messages,
+          signal: r.signal,
+          pause: () => this.pause(call.conversationId),
+          endCall: r.endCall,
+        }),
+      user: (id) => mind.user(id),
+      join: async () => (await rest.request<{ media: MediaGrant }>("POST", callPath("join"), { idempotent: true })).media,
+      leave: () => rest.request("POST", callPath("leave"), { idempotent: true }),
+      onError: (e) => this.report(e),
+    });
+    if (!this.considered.has(call.id)) return;
+    this.links.set(call.id, link);
+    const about = { callId: call.id, conversationId: call.conversationId, user: caller };
+    let started = false;
+    void link.done.then((transcript) => {
+      this.links.delete(call.id);
+      mind.forget(call.id);
+      if (started) this.tell("call_ended", { ...about, transcript });
+    });
+    this.tell("call_started", about);
+    started = true;
+    await link.start();
+  }
+
+  // ---------------------------------------------------------------- events
+
+  private tell<E extends keyof AgentEvents>(event: E, data: Parameters<AgentEvents[E]>[0]): void {
+    this.emitter.emit(event, data);
+  }
+
+  private report(e: AgentError): void {
+    if (this.emitter.listenerCount("error")) this.tell("error", e);
+    // Causes can quote what people wrote, so only the message is logged.
+    else console.error(`[byotalk/ai] ${e.code}: ${e.message}`);
+  }
+}
+
+/** An AI user for chat and calls. Your API keys and data stay in your backend; rules, voice and language come from the portal. */
+export const createByotalkAgent = (options: AgentOptions): ByotalkAgent => new ByotalkAgent(options);

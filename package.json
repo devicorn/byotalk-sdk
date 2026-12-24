@@ -58,6 +58,16 @@
         "default": "./dist/calls.cjs"
       }
     },
+    "./ai": {
+      "import": {
+        "types": "./dist/ai.d.ts",
+        "default": "./dist/ai.js"
+      },
+      "require": {
+        "types": "./dist/ai.d.cts",
+        "default": "./dist/ai.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "bin": {
@@ -80,6 +90,7 @@
   "peerDependencies": {
     "@react-native-async-storage/async-storage": ">=1.19",
     "@react-native-community/netinfo": ">=11",
+    "ai": ">=5",
     "mediasoup-client": "^3.24.4",
     "mongodb": "^7.7.0",
     "mysql2": "^3.24.5",
@@ -111,18 +122,28 @@
     },
     "pg": {
       "optional": true
+    },
+    "ai": {
+      "optional": true
     }
   },
   "devDependencies": {
+    "@ai-sdk/deepgram": "^3.1.72",
+    "@ai-sdk/elevenlabs": "^3.0.103",
+    "@ai-sdk/openai-compatible": "^3.0.111",
     "@changesets/cli": "^3.0.3",
     "@eslint/js": "^10.0.1",
+    "@langchain/core": "^1.5.7",
+    "@langchain/langgraph": "^1.8.2",
     "@playwright/test": "^1.63.0",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.23.1",
+    "ai": "^7.1.18",
     "esbuild": "^0.28.2",
     "eslint": "^10.12.0",
     "fake-mediastreamtrack": "^2.2.1",
     "globals": "^17.13.0",
+    "langchain": "^1.6.14",
     "mediasoup-client": "^3.24.4",
     "mongodb": "^7.7.0",
     "mysql2": "^3.24.5",
@@ -130,7 +151,11 @@
     "tsup": "^8.5.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.71.0",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "zod": "^4.6.7"
   },
-  "packageManager": "pnpm@11.9.0"
+  "packageManager": "pnpm@11.9.0",
+  "dependencies": {
+    "@evan/opus": "1.0.3"
+  }
 }

@@ -1,4 +1,5 @@
 // The client: connection machine, sync engine, outbox, receipts, presence (docs/09-SDK-DESIGN.md §3–4).
+import { SDK_VERSION } from "./version.js";
 import { AuthManager, SECRET_KEY_MESSAGE, type TokenSource } from "./auth.js";
 import { Conversation, toMessage, type ServerConversation, type ServerMessage } from "./conversation.js";
 import { ChatError } from "./errors.js";
@@ -10,7 +11,7 @@ import { UnreadTracker, type PreviewMode, type UnreadConversation, type UnreadSt
 import { backoffDelay, Emitter, path } from "./util.js";
 import { Uploader } from "./uploader.js";
 
-export const SDK_VERSION = "0.4.0";
+export { SDK_VERSION };
 
 export interface ChatOptions {
   env: string;

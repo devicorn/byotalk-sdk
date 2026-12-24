@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **AI agents: `byotalk/ai` with `createByotalkAgent()`.** A backend agent that answers chats and calls as a normal user. `llm` takes a LangChain model, a LangGraph graph, a Vercel AI SDK model, any OpenAI-compatible endpoint or a function; `stt` and `tts` take Vercel AI SDK models, OpenAI-compatible endpoints or functions. Dashboard rules and settings have priority over code. Needs a ByoTalk server with AI mode.
+- New dependency `@evan/opus` (WebAssembly), used only by `byotalk/ai`. The browser bundles do not include it.
+
 ## 0.4.0
 
 ### Added

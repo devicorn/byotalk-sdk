@@ -14,6 +14,8 @@ export class Signaling {
     private readonly WS: WebSocketCtor,
     private readonly onNotify: (t: string, d: Record<string, unknown>) => void,
     private readonly onClose: (code: number, reason: { code?: string; message?: string }) => void,
+    /** Set by the audio bridge (`byotalk/ai`): receives binary frames. */
+    private readonly onBinary?: (data: Uint8Array) => void,
   ) {}
 
   open(url: string, timeoutMs = 10_000): Promise<void> {
@@ -25,6 +27,7 @@ export class Signaling {
     return new Promise((resolve, reject) => {
       const ws = new this.WS(`${url.replace(/\/$/, "")}/v1/call`, ["call.v1"]);
       this.ws = ws;
+      if (this.onBinary) (ws as { binaryType?: string }).binaryType = "arraybuffer";
       const timer = setTimeout(() => {
         ws.close(4000, "connect timeout");
         reject(new ChatError({ code: "timeout", type: "network", message: "Media server did not answer" }));
@@ -36,7 +39,11 @@ export class Signaling {
         resolve();
       };
       ws.onerror = () => {};
-      ws.onmessage = (ev) => this.onMessage(String(ev.data));
+      ws.onmessage = (ev) => {
+        const data: unknown = ev.data;
+        if (this.onBinary && data instanceof ArrayBuffer) this.onBinary(new Uint8Array(data));
+        else this.onMessage(String(data));
+      };
       ws.onclose = (ev) => {
         clearTimeout(timer);
         if (this.ws !== ws) return;
@@ -70,6 +77,10 @@ export class Signaling {
 
   notify(t: string, d: unknown) {
     if (this.ws?.readyState === 1) this.ws.send(JSON.stringify({ t, d }));
+  }
+
+  sendBinary(data: Uint8Array) {
+    if (this.ws?.readyState === 1) (this.ws as unknown as { send(data: Uint8Array): void }).send(data);
   }
 
   /** Closes without reporting it through onClose. */
