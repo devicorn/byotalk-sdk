@@ -5,7 +5,12 @@ async function json(res: Response) {
   return body;
 }
 
-export async function createDevEnv(api: string, name = "SDK call tests"): Promise<string> {
+export async function createDevEnv(api: string, name?: string): Promise<string> {
+  return (await createProject(api, name)).env;
+}
+
+/** A development environment with its secret key. */
+export async function createProject(api: string, name = "SDK call tests"): Promise<{ env: string; secretKey: string }> {
   const email = `sdk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}@example.com`;
   const link = await json(await fetch(`${api}/v1/auth/magic-link`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email }) }));
   const token = new URL(link.devLink).searchParams.get("token");
@@ -14,5 +19,8 @@ export async function createDevEnv(api: string, name = "SDK call tests"): Promis
   const h = { cookie, "x-byotalk-dashboard": "1", "content-type": "application/json" };
   const me = await json(await fetch(`${api}/v1/auth/me`, { headers: h }));
   const project = await json(await fetch(`${api}/v1/dashboard/orgs/${me.orgs[0].id}/projects`, { method: "POST", headers: h, body: JSON.stringify({ name }) }));
-  return project.environments.find((e: { kind: string }) => e.kind === "development").id;
+  const env: string = project.environments.find((e: { kind: string }) => e.kind === "development").id;
+  const keys = await json(await fetch(`${api}/v1/dashboard/envs/${env}/keys`, { headers: h }));
+  const { secret } = await json(await fetch(`${api}/v1/dashboard/envs/${env}/keys/${keys.data[0].id}/reveal`, { method: "POST", headers: h }));
+  return { env, secretKey: secret };
 }

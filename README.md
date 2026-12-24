@@ -143,6 +143,37 @@ Tested: integration tests against the server, and real-Chromium tests (`pnpm tes
 
 Types: `CallClient`, `Call`, `CallInfo`, `Participant`, `CallState`, `CallStats` (exported from `byotalk/calls`); source in [`src/calls/`](src/calls/). Maintainers: the full API, states, events and errors are in `docs/09-SDK-DESIGN.md` §9 and the architecture and media protocol in `docs/19-CALLS.md` of the `byotalk-server` repository.
 
+## AI agents
+
+`byotalk/ai` runs in your backend and turns a user into an AI agent that answers chats and calls. Use any provider; your AI keys stay in your process.
+
+```ts
+import { ChatServer } from "byotalk/server";
+import { createByotalkAgent } from "byotalk/ai";
+
+const agent = createByotalkAgent({
+  server: new ChatServer({ secretKey: process.env.BYOTALK_SECRET_KEY! }),
+  userId: "ai_support",
+  name: "Support",
+  llm,                 // LangChain model, LangGraph graph, Vercel AI SDK model, { baseUrl, model, apiKey } or a function
+  stt, tts,            // optional, for calls: Vercel AI SDK models, { baseUrl, model, apiKey } or functions
+  instructions: "You help customers of Acme.",
+  context: async ({ user }) => `Plan: ${await planOf(user.id)}`,
+});
+agent.on("error", (e) => console.error(e.code, e.message));
+await agent.start();
+```
+
+- `llm` as `{ baseUrl, model, apiKey }` covers every OpenAI-compatible endpoint: OpenRouter, DeepSeek, GLM, Ollama, your own gateway. For OpenAI itself with `tools`, pass a Vercel AI SDK or LangChain model (Responses API).
+- Rules, voice and behaviour can be changed in the dashboard (**AI agents**) without a deploy. Dashboard rules have priority over `instructions` and `context`.
+- Pauses, interruptions, several messages in a row, retries and duplicate events are handled for you.
+- `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.
+- `agent.handleWebhook(rawBody, headers)` answers chat from a serverless function.
+- [`examples/ai-support/`](examples/ai-support/) is a complete web app: chat, calls, customer context and a tool.
+- Node.js 22 or newer. The framework packages are optional; install only what you use.
+
+Tested with fake providers, and with real local models (Ollama, Whisper) in chat and in calls. Not yet verified: accounts of commercial providers, real phones, Safari and Firefox. Full guide: `/docs/ai` on the ByoTalk site.
+
 ## Bring your own database
 
 The database drivers are optional peer dependencies, so web and mobile installs don't carry them; `npx -p` fetches the one the CLI needs. `--schema` is the Postgres schema, or the MySQL table / MongoDB collection prefix; the `_` separator is added for you (`--schema byotalk` gives `byotalk_messages`).

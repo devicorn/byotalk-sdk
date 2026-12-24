@@ -50,7 +50,7 @@ export interface WebhookEvent<T = Record<string, unknown>> {
 
 export class ChatServer {
   private readonly secret: string;
-  private readonly baseUrl: string;
+  readonly baseUrl: string;
   private readonly webhookSecret?: string;
   /** Key id: "key_" + first 16 chars of base64url(sha256(secret)) — the JWT kid. */
   readonly keyId: string;

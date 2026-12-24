@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- `byotalk/ai`: `createByotalkAgent` turns a user into an AI agent that answers chats and calls from your backend. `llm`, `stt` and `tts` take any provider or framework; your AI keys stay in your process. Needs Node.js 22 and a ByoTalk server with AI agents. See `/docs/ai` on the ByoTalk site and `examples/ai-support`.
+- New dependency `@evan/opus` (WebAssembly), used only by `byotalk/ai`. The browser bundles do not include it.
+
+### Fixed
+
+- `byotalk db migrate` for MySQL now checks that the TLS certificate belongs to the host, as the ByoTalk server already does. If you connect through a tunnel or an IP address that the certificate does not name, use `ssl-mode=REQUIRED` for that command.
+- `byotalk db migrate` works again with `ssl-mode=DISABLED` (local MySQL 8) on current `mysql2` versions.
+
 ## 0.4.0
 
 ### Added
