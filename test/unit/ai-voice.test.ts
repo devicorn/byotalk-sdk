@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CALL_RATE, FRAME_SAMPLES } from "../../src/ai/audio.js";
 import { guard, TimeoutError, within } from "../../src/ai/flow.js";
+import { isInvented } from "../../src/ai/text.js";
 import { AgentError, type AgentSettings, type AgentUser } from "../../src/ai/types.js";
-import { type ThinkRequest, VoiceSession } from "../../src/ai/voice.js";
+import { type ThinkRequest, type TurnTiming, SoundCache, VoiceSession } from "../../src/ai/voice.js";
 
 const none: AgentSettings = {
   chatEnabled: null, callsEnabled: null, rules: null, greeting: null, fallback: null, language: null, voice: null,
@@ -24,13 +25,20 @@ class Call {
   asked = 0;
   answer: (r: ThinkRequest) => AsyncIterable<string> = async function* () { yield "Sure, I can do that."; };
   ttsFails = false;
+  /** How many times the voice returns silence before it speaks, and how long it is silent before each first word. */
+  mute = 0;
+  leadMs = 0;
   settings = { ...none, greeting: "Hello there." } as AgentSettings;
   /** Every microphone in the call. All but the one that `run` is called with are quiet. */
   private readonly others = new Map<string, AgentUser>();
   private ts = 0;
+  /** What the microphone picks up while nobody talks. Default: almost nothing. */
+  background: ((i: number) => number) | null = null;
   readonly session: VoiceSession;
 
-  constructor(o: { group?: boolean; settings?: Partial<AgentSettings> } = {}) {
+  readonly timings: TurnTiming[] = [];
+
+  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: string | string[]; sounds?: SoundCache } = {}) {
     Object.assign(this.settings, o.settings);
     this.session = new VoiceSession({
       line: {
@@ -47,6 +55,9 @@ class Call {
       settings: async () => this.settings,
       agentId: "agent", name: "Maya", group: o.group ?? false, history: [],
       onError: (e) => void this.errors.push(e),
+      onTurn: (t) => void this.timings.push(t),
+      ...(o.filler ? { filler: o.filler } : {}),
+      ...(o.sounds ? { sounds: o.sounds } : {}),
     });
   }
 
@@ -55,7 +66,7 @@ class Call {
     this.others.set(stream, user);
     for (let t = 0; t < ms; t += 20) {
       const f = new Int16Array(FRAME_SAMPLES);
-      for (let i = 0; i < f.length; i++) f[i] = loud ? 6000 * Math.sin((2 * Math.PI * 200 * (this.ts + i)) / CALL_RATE) : (i % 7) - 3;
+      for (let i = 0; i < f.length; i++) f[i] = loud ? 6000 * Math.sin((2 * Math.PI * 200 * (this.ts + i)) / CALL_RATE) : this.background ? this.background(this.ts + i) : (i % 7) - 3;
       this.session.hear(stream, user, f, this.ts);
       for (const [id, u] of this.others) if (id !== stream) this.session.hear(id, u, f.map((_, i) => (i % 7) - 3), this.ts);
       this.ts += FRAME_SAMPLES;
@@ -86,8 +97,25 @@ async function* sing(call: Call, text: string) {
   // 60 ms per character, like speech.
   const samples = new Float32Array(Math.round(text.length * 0.06 * 24000));
   for (let i = 0; i < samples.length; i++) samples[i] = 0.2 * Math.sin((2 * Math.PI * 220 * i) / 24000);
-  yield { samples, sampleRate: 24000 };
+  if (call.leadMs) yield { samples: new Float32Array(call.leadMs * 24).fill(0.001), sampleRate: 24000 };
+  yield { samples: call.mute > 0 && text === "Hello there." ? samples.map((v) => v / 100) : samples, sampleRate: 24000 };
+  if (text === "Hello there.") call.mute--;
 }
+
+/** Repeatable noise between -1 and 1. */
+function random(): () => number {
+  let x = 1;
+  return () => (x = (x * 48271) % 2147483647) / 1073741823.5 - 1;
+}
+
+/** A room at about -42 dB. The noise suppression of the phone lets it drop to nothing for 40 ms every 600 ms. */
+function room(): (i: number) => number {
+  const r = random();
+  return (i) => ((i / FRAME_SAMPLES) % 30 < 2 ? 3 : 450) * r();
+}
+
+/** A sound that every loudness detector takes for a voice, for example a television next to the phone. */
+const television = (i: number) => 6000 * (0.6 + 0.4 * Math.sin((2 * Math.PI * 4 * i) / CALL_RATE)) * Math.sin((2 * Math.PI * 180 * i) / CALL_RATE);
 
 beforeEach(() => void vi.useFakeTimers());
 afterEach(() => void vi.useRealTimers());
@@ -321,6 +349,228 @@ describe("voice session", () => {
     await c.run(9000);
     expect(c.spoken.join(" ")).toBe("First sentence here. Second sentence here. Third sentence here. Fourth sentence here.");
     c.session.stop();
+  });
+});
+
+describe("voice session in a noisy room", () => {
+  it("greets and answers although the room is never quiet", async () => {
+    const c = new Call();
+    c.background = room();
+    await c.begin();
+    await c.run(2000);
+    expect(c.lines).toEqual(["assistant: Hello there."]);
+    await c.say("Book a table.");
+    await c.run(3500);
+    expect(c.lines).toEqual(["assistant: Hello there.", "user: Book a table.", "assistant: Sure, I can do that."]);
+    c.session.stop();
+  });
+
+  it("does not wait for a sound that never ends", async () => {
+    const c = new Call();
+    c.background = television;
+    await c.begin();
+    await c.run(2000);
+    expect(c.lines).toEqual(["assistant: Hello there."]);
+    c.heardNow = "The weather for tomorrow is sunny";
+    await c.run(35_000);
+    expect(c.lines).toContain("assistant: Sure, I can do that.");
+    c.session.stop();
+  });
+
+  it("asks less and less often whether a constant noise contains words", async () => {
+    const c = new Call();
+    c.background = television;
+    await c.begin();
+    await c.run(60_000);
+    expect(c.thinks.length).toBeLessThanOrEqual(3);
+    expect(c.asked).toBeLessThanOrEqual(6);
+    c.session.stop();
+  });
+
+  it("finishes the greeting when the caller says hello at the same time", async () => {
+    const c = new Call();
+    await c.session.open();
+    await c.run(200);
+    c.session.start(ana);
+    await c.say("Hello?", 500);
+    await c.run(2500);
+    expect(c.lines.filter((l) => l.startsWith("assistant"))).toEqual(["assistant: Hello there."]);
+    expect(c.thinks).toHaveLength(0);
+    c.session.stop();
+  });
+
+  it("answers after the greeting what the caller asked during it", async () => {
+    const c = new Call();
+    await c.session.open();
+    await c.run(200);
+    c.session.start(ana);
+    await c.say("I need a table for two.", 500);
+    await c.run(4000);
+    expect(c.lines.at(-1)).toBe("assistant: Sure, I can do that.");
+    expect(c.lines).toContain("assistant: Hello there.");
+    c.session.stop();
+  });
+
+  it("lets a caller who goes on talking finish before it answers", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    await c.say("I need a table.");
+    await c.run(700);
+    await c.say("For two people.", 1700);
+    expect(c.spoken.filter((s) => s.startsWith("Sure")).length).toBeLessThanOrEqual(1);
+    await c.run(3500);
+    expect(c.lines.filter((l) => l === "assistant: Sure, I can do that.")).toHaveLength(1);
+    c.session.stop();
+  });
+});
+
+describe("voice session with a slow answer", () => {
+  const heard = (c: Call) => c.session.transcript.filter((t) => t.role === "assistant").map((t) => t.text);
+  const later = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  it("says the filler once, and then the answer", async () => {
+    const c = new Call({ filler: "One moment, please." });
+    c.answer = async function* () { await later(5000); yield "Here it is, all done."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Find me a table.");
+    await c.run(10_000);
+    expect(heard(c)).toEqual(["Hello there.", "One moment, please. Here it is, all done."]);
+    c.session.stop();
+  });
+
+  it("does not say the filler before a quick answer", async () => {
+    const c = new Call({ filler: "One moment, please." });
+    await c.begin();
+    await c.run(1500);
+    await c.say("Find me a table.");
+    await c.run(5000);
+    expect(heard(c).join()).not.toContain("One moment");
+    c.session.stop();
+  });
+
+  it("speaks what was written before a tool while the tool runs", async () => {
+    const c = new Call({ filler: "One moment, please." });
+    c.answer = async function* (r) { yield "Let me check that."; await r.onTool?.(); await later(4000); yield "It is free for you."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Is it free?");
+    await c.run(3000);
+    await c.run(6000);
+    expect(heard(c)).toEqual(["Hello there.", "Let me check that. It is free for you."]);
+    c.session.stop();
+  });
+
+  it("takes turns with several fillers, and makes each of them once", async () => {
+    const c = new Call({ filler: ["Okay.", "Let me see."] });
+    c.answer = async function* () { await later(3000); yield "Here it is, all done."; };
+    await c.begin();
+    await c.run(1500);
+    for (let i = 0; i < 3; i++) {
+      await c.say("Find me a table.");
+      await c.run(9000);
+    }
+    expect(heard(c).slice(1)).toEqual(["Okay. Here it is, all done.", "Let me see. Here it is, all done.", "Okay. Here it is, all done."]);
+    expect(c.spoken.filter((t) => t === "Okay.")).toHaveLength(1);
+    c.session.stop();
+  });
+
+  it("does not make the greeting again for the next call", async () => {
+    const sounds = new SoundCache();
+    const first = new Call({ sounds });
+    await first.begin();
+    await first.run(2000);
+    first.session.stop();
+    const second = new Call({ sounds });
+    await second.begin();
+    await second.run(2000);
+    expect(first.spoken).toContain("Hello there.");
+    expect(second.spoken).toEqual([]);
+    expect(heard(second)).toEqual(["Hello there."]);
+    second.session.stop();
+  });
+
+  it("reports where the time went", async () => {
+    const c = new Call();
+    c.answer = async function* () { await later(1000); yield "Here it is, all done."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Find me a table.");
+    await c.run(5000);
+    expect(c.timings).toHaveLength(1);
+    const t = c.timings[0]!;
+    expect(t.totalMs).toBeGreaterThan(1000);
+    expect(Math.abs(t.listenMs + t.thinkMs + t.speakMs - t.totalMs)).toBeLessThanOrEqual(3);
+    c.session.stop();
+  });
+
+  it("ignores what speech recognition invents for noise", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    await c.say("Thanks for watching!");
+    await c.run(3000);
+    expect(c.thinks).toHaveLength(0);
+    c.session.stop();
+  });
+});
+
+describe("voice session with a voice that returns silence", () => {
+  it("asks for the sound again, and keeps only what can be heard", async () => {
+    const sounds = new SoundCache();
+    const c = new Call({ sounds });
+    c.mute = 2;
+    await c.begin();
+    await c.run(2000);
+    expect(c.spoken.filter((t) => t === "Hello there.")).toHaveLength(3);
+    expect(c.lines).toEqual(["assistant: Hello there."]);
+    expect(c.playedFrames).toBeGreaterThan(30);
+    expect(c.errors).toEqual([]);
+    c.session.stop();
+    const next = new Call({ sounds });
+    await next.begin();
+    await next.run(2000);
+    expect(next.spoken).toEqual([]);
+    expect(next.playedFrames).toBeGreaterThan(30);
+    next.session.stop();
+  });
+
+  it("reports a sentence that stays silent, says the rest, and does not keep the silence", async () => {
+    const sounds = new SoundCache();
+    const c = new Call({ sounds });
+    c.mute = 3;
+    await c.begin();
+    await c.run(2000);
+    expect(c.errors.map((e) => e.code)).toEqual(["tts_failed"]);
+    await c.say("Book a table.");
+    await c.run(3000);
+    expect(c.lines.at(-1)).toBe("assistant: Sure, I can do that.");
+    c.session.stop();
+    const next = new Call({ sounds });
+    await next.begin();
+    await next.run(500);
+    expect(next.spoken).toContain("Hello there.");
+    next.session.stop();
+  });
+
+  it("leaves out the silence before the first word", async () => {
+    const played = async (leadMs: number) => {
+      const c = new Call();
+      c.leadMs = leadMs;
+      await c.begin();
+      await c.run(3000);
+      c.session.stop();
+      return c.playedFrames;
+    };
+    expect((await played(800)) - (await played(0))).toBeLessThanOrEqual(3);
+  });
+});
+
+describe("invented transcripts", () => {
+  it("are told from speech", () => {
+    for (const t of ["Thank you for watching.", "[Music]", "(coughs)", "Subtitles by the Amara.org community", "♪ ♪", "..."]) expect(isInvented(t), t).toBe(true);
+    for (const t of ["Thank you.", "Hello?", "हाँ", "I watch (a lot of) films", "42", "", "How do I subscribe?"]) expect(isInvented(t), t).toBe(false);
   });
 });
 

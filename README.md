@@ -197,7 +197,17 @@ await agent.start();
 - `llm` as `{ baseUrl, model, apiKey }` covers every OpenAI-compatible endpoint: OpenRouter, DeepSeek, GLM, Ollama, your own gateway. For OpenAI itself with `tools`, pass a Vercel AI SDK or LangChain model (Responses API).
 - `llm`, `stt` and `tts` also take a list, such as `stt: [groq, openai]`. When one provider fails or hangs, the next one answers. The voice from the settings belongs to the first `tts`; give the others their own voice.
 - Rules, voice and behaviour can be changed in the dashboard (**AI agents**) without a deploy. Dashboard rules have priority over `instructions` and `context`.
-- Pauses, interruptions, several messages in a row, retries and duplicate events are handled for you.
+- Pauses, interruptions, background noise, several messages in a row, retries and duplicate events are handled for you.
+- Calls that feel like a phone call need a quick first word. Give calls a fast model, or the same model with little reasoning, and a short sentence for answers that take longer:
+
+  ```ts
+  calls: {
+    llm: fastModel,                              // default: `llm`
+    filler: ["One moment, please.", "Let me see."], // take turns, made in advance, play at once
+  }
+  ```
+
+  Run the agent on a server with a fast connection to your providers. `agent.on("call_turn", (t) => console.log(t.totalMs, t.sttMs, t.thinkMs, t.speakMs))` shows which step makes callers wait.
 - `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.
 - `agent.handleWebhook(rawBody, headers)` answers chat from a serverless function.
 - [`examples/ai-support/`](examples/ai-support/) is a complete web app: chat, calls, customer context and a tool.

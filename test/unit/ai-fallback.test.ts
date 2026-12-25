@@ -194,6 +194,68 @@ describe("a list of speech providers", () => {
     expect(await resolveSTTs([stt("a", async () => ""), stt("b", async () => "noise")], report).transcribe(audio())).toBe("");
     expect(asked).toEqual(["a"]);
   });
+  it("asks the next one too when the first is slow, and takes the first answer", async () => {
+    let aborted = false;
+    const slow = stt("a", (r) => (r.signal.addEventListener("abort", () => (aborted = true)), never()));
+    const list = resolveSTTs([slow, stt("b", async () => (await sleep(1), "namaste"))], report);
+    const text = list.transcribe(audio());
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(asked).toEqual(["a"]);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await text).toBe("namaste");
+    expect(aborted).toBe(true);
+    expect(errors.map((e) => e.message)).toEqual(['"a" was slow, "b" answered first']);
+    // It has shown that it is faster now.
+    const again = list.transcribe(audio());
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await again).toBe("namaste");
+    expect(asked).toEqual(["a", "b", "b"]);
+  });
+  it("still takes the answer of the first one after the second has started", async () => {
+    const list = resolveSTTs([stt("a", async () => (await sleep(1.5), "first")), stt("b", async () => (await sleep(1), "second"))], report);
+    const text = list.transcribe(audio());
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await text).toBe("first");
+    expect(asked).toEqual(["a", "b"]);
+    expect(errors).toEqual([]);
+  });
+  it("fails when all of them fail, but waits for the one that still works on it", async () => {
+    const both = resolveSTTs([stt("a", async () => { throw http(500); }), stt("b", async () => { throw http(503); })], report);
+    await expect(both.transcribe(audio())).rejects.toThrow("HTTP 503");
+    const late = resolveSTTs([stt("a", async () => (await sleep(3), "late")), stt("b", async () => { throw http(500); })], report);
+    const text = late.transcribe(audio());
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await text).toBe("late");
+  });
+  it("stops all of them when the caller goes on talking", async () => {
+    const stopped: string[] = [];
+    const hanging = (name: string) => stt(name, (r) => (r.signal.addEventListener("abort", () => stopped.push(name)), never()));
+    const ac = new AbortController();
+    const text = resolveSTTs([hanging("a"), hanging("b"), hanging("c")], report).transcribe({ ...audio(), signal: ac.signal });
+    const failed = expect(text).rejects.toThrow("enough");
+    await vi.advanceTimersByTimeAsync(1300);
+    ac.abort(new Error("enough"));
+    await failed;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(stopped).toEqual(["a", "b"]);
+    expect(asked).toEqual(["a", "b"]);
+    expect(errors).toEqual([]);
+  });
+  it("leaves a provider alone for longer each time it fails again", async () => {
+    const list = resolveSTTs([stt("a", async () => { throw http(429); }), stt("b", async () => "ok")], report);
+    const tried = async () => {
+      asked = [];
+      await list.transcribe(audio());
+      return asked.includes("a");
+    };
+    expect(await tried()).toBe(true);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await tried()).toBe(true);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await tried()).toBe(false);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await tried()).toBe(true);
+  });
   it("speaks with the next one, in its own voice", async () => {
     expect(await speak(resolveTTSs([tts("a", [0], http(500)), tts("b", [10, 10])], report))).toBe(20);
     expect(voices).toEqual({ a: "maya", b: undefined });

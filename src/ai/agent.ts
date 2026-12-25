@@ -14,7 +14,7 @@ import { resolveLLMs, resolveSTTs, resolveTTSs } from "./fallback.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
 import type { VoiceDetector } from "./turns.js";
 import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
-import type { TranscriptEntry } from "./voice.js";
+import { SoundCache, type TranscriptEntry, type TurnTiming } from "./voice.js";
 
 export interface CallOptions {
   /**
@@ -26,6 +26,16 @@ export interface CallOptions {
   maxConcurrent?: number;
   /** Replaces the built-in detection of speech, for example with a neural model. */
   detector?: () => VoiceDetector;
+  /**
+   * The model for calls, when it should not be the one for chat. On a call the first words must come within a second or two,
+   * so use a fast model here, or the same model with little or no reasoning. Default: `llm`.
+   */
+  llm?: LLM | LLM[];
+  /**
+   * Said when an answer takes longer than 0.7 seconds and nothing was said yet, for example "One moment, please."
+   * Several take turns: `["Okay.", "Let me see."]`. They are made when a call starts, so they play at once.
+   */
+  filler?: string | string[];
 }
 
 export interface AgentOptions {
@@ -74,6 +84,8 @@ export interface AgentEvents {
   error: (e: AgentError) => void;
   call_started: (c: { callId: string; conversationId: string; user: AgentUser }) => void;
   call_ended: (c: EndedCall) => void;
+  /** The agent began to answer in a call. Shows which step makes callers wait. Contains nothing that was said. */
+  call_turn: (t: TurnTiming & { callId: string; conversationId: string; user: AgentUser }) => void;
 }
 
 const API = "https://api.byotalk.com";
@@ -113,6 +125,7 @@ export class ByotalkAgent {
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private starting: Promise<void> | null = null;
   private wasOpen = false;
+  private readonly sounds = new SoundCache();
   private registeredAt = 0;
   private registering: Promise<unknown> | null = null;
   private stopping = false;
@@ -126,6 +139,8 @@ export class ByotalkAgent {
     const onError = (e: AgentError) => this.report(e);
     const brain = resolveLLMs(o.llm, onError);
     if (o.tools?.length && !brain.tools) throw invalid("This model runs its own tools. Add your tools to the graph or agent instead of `tools`");
+    const callBrain = o.calls && o.calls.llm ? resolveLLMs(o.calls.llm, onError) : brain;
+    if (o.tools?.length && !callBrain.tools) throw invalid("The model in `calls.llm` runs its own tools. Add your tools to the graph or agent instead of `tools`");
     this.llmName = brain.name;
     this.stt = o.stt ? resolveSTTs(o.stt, onError) : null;
     this.tts = o.tts ? resolveTTSs(o.tts, onError) : null;
@@ -138,6 +153,7 @@ export class ByotalkAgent {
       agentId: o.userId,
       name,
       brain,
+      callBrain,
       tools: o.tools ?? [],
       instructions: o.instructions ?? "",
       context: o.context,
@@ -403,6 +419,9 @@ export class ByotalkAgent {
       stt,
       tts,
       detector: calls.detector,
+      filler: calls.filler,
+      sounds: this.sounds,
+      onTurn: (timing, user) => this.tell("call_turn", { ...timing, callId: call.id, conversationId: call.conversationId, user }),
       settings: () => mind.settings(),
       think: (r) =>
         mind.reply({
@@ -413,6 +432,7 @@ export class ByotalkAgent {
           signal: r.signal,
           pause: () => this.pause(call.conversationId),
           endCall: r.endCall,
+          ...(r.onTool ? { onTool: r.onTool } : {}),
         }),
       user: (id) => mind.user(id),
       isAgent: (id) => this.chat.isAgent(id),

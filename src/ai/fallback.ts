@@ -1,12 +1,16 @@
 // Several providers for one job (docs/20-AI.md §4.1): when one fails or hangs, the next one answers.
 import { isEndpoint, isRecord, resolveLLM } from "./brain.js";
-import { guard, IDLE_TIMEOUT_MS, statusOf, STT_TIMEOUT_MS, TEXT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS } from "./flow.js";
+import { guard, IDLE_TIMEOUT_MS, statusOf, TEXT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS } from "./flow.js";
 import { resolveSTT, resolveTTS } from "./speech.js";
 import { AgentError, type Brain, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS } from "./types.js";
 
 /** How long a provider that failed is tried last. */
 const LIMITED_MS = 60_000;
 const FAILED_MS = 30_000;
+/** Each further failure in a row doubles the time, up to this. */
+const MAX_REST_MS = 5 * 60_000;
+/** A provider that has not answered by then gets competition from the next one. */
+const HEDGE_MS = 1_200;
 
 type Report = (e: AgentError) => void;
 type Code = "llm_failed" | "stt_failed" | "tts_failed";
@@ -25,6 +29,7 @@ interface Attempt<P, T> {
 class Chain<P extends { readonly name: string }> {
   readonly name: string;
   private readonly restingUntil = new Map<P, number>();
+  private readonly failures = new Map<P, number>();
 
   constructor(
     private readonly providers: P[],
@@ -41,6 +46,94 @@ class Chain<P extends { readonly name: string }> {
     return this.providers.map((p) => ({ p, rest: rest(p) })).sort((a, b) => a.rest - b.rest).map((x) => x.p);
   }
 
+  private rest(p: P, ms: number): void {
+    // Several requests that fail at the same time are one failure.
+    if ((this.restingUntil.get(p) ?? 0) > performance.now() + ms / 2) return;
+    const failures = this.failures.get(p) ?? 0;
+    this.failures.set(p, failures + 1);
+    this.restingUntil.set(p, performance.now() + Math.min(ms * 2 ** failures, MAX_REST_MS));
+  }
+
+  private failed(p: P, e: unknown): void {
+    const status = statusOf(e);
+    // These say that the request was wrong, not that the provider is down.
+    if (status !== 400 && status !== 413 && status !== 422) this.rest(p, status === 429 ? LIMITED_MS : FAILED_MS);
+  }
+
+  private works(p: P): void {
+    this.restingUntil.delete(p);
+    this.failures.delete(p);
+  }
+
+  private switched(from: P, to: P, problem: unknown): void {
+    // Messages of other errors can quote what people wrote. They stay in the cause.
+    const why = problem instanceof AgentError || problem instanceof TimeoutError ? `: ${problem.message}` : "";
+    this.report(new AgentError(this.code, `"${from.name}" failed, trying "${to.name}"${why}`, { cause: problem }));
+  }
+
+  /**
+   * For work without side effects: the next provider starts when one fails or is slow, and the first answer wins.
+   * The caller limits the whole time through `signal`.
+   */
+  race<T>(open: (provider: P, signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+    const order = this.order();
+    const cut = new AbortController();
+    const either = AbortSignal.any([signal, cut.signal]);
+    const running = new Set<P>();
+    let started = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise<T>((resolve, reject) => {
+      const end = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        cut.abort();
+      };
+      const onAbort = () => {
+        end();
+        reject(signal.reason as Error);
+      };
+      const start = () => {
+        clearTimeout(timer);
+        const p = order[started++]!;
+        running.add(p);
+        if (started < order.length) timer = setTimeout(start, HEDGE_MS);
+        Promise.resolve()
+          .then(() => open(p, either))
+          .then(
+            (answer) => {
+              if (either.aborted) return;
+              this.works(p);
+              running.delete(p);
+              // They had a head start and still lost, so the winner goes first for a while.
+              for (const slow of running) {
+                if (order.indexOf(slow) > order.indexOf(p)) continue;
+                this.rest(slow, FAILED_MS);
+                this.report(new AgentError(this.code, `"${slow.name}" was slow, "${p.name}" answered first`));
+              }
+              end();
+              resolve(answer);
+            },
+            (e: unknown) => {
+              if (either.aborted) return;
+              running.delete(p);
+              this.failed(p, e);
+              const next = order[started];
+              if (next) {
+                this.switched(p, next, e);
+                start();
+              } else if (!running.size) {
+                end();
+                reject(e as Error);
+              }
+            },
+          );
+      };
+      if (signal.aborted) return reject(signal.reason as Error);
+      signal.addEventListener("abort", onAbort, { once: true });
+      start();
+    });
+  }
+
   async *run<T>(o: Attempt<P, T>): AsyncGenerator<T> {
     const order = this.order();
     for (const [i, p] of order.entries()) {
@@ -53,7 +146,7 @@ class Chain<P extends { readonly name: string }> {
         for await (const piece of guard((s) => o.open(p, s), { signal: o.signal, ms: o.ms / order.length, busy: settled })) {
           if (!answered && o.answers(piece)) {
             answered = true;
-            this.restingUntil.delete(p);
+            this.works(p);
           }
           yield piece;
         }
@@ -61,15 +154,11 @@ class Chain<P extends { readonly name: string }> {
         problem = new AgentError(this.code, "The provider returned nothing");
       } catch (e) {
         if (o.signal.aborted || (e instanceof AgentError && e.code === "llm_refused")) throw e;
-        const status = statusOf(e);
-        // These say that the request was wrong, not that the provider is down.
-        if (status !== 400 && status !== 413 && status !== 422) this.restingUntil.set(p, performance.now() + (status === 429 ? LIMITED_MS : FAILED_MS));
+        this.failed(p, e);
         if (settled()) throw e;
         problem = e;
       }
-      // Messages of other errors can quote what people wrote. They stay in the cause.
-      const why = problem instanceof AgentError || problem instanceof TimeoutError ? `: ${problem.message}` : "";
-      this.report(new AgentError(this.code, `"${p.name}" failed, trying "${next!.name}"${why}`, { cause: problem }));
+      this.switched(p, next!, problem);
     }
   }
 }
@@ -129,14 +218,8 @@ export function resolveSTTs(stt: STT | STT[], report: Report): SpeechToText {
   return {
     kind: "byotalk-stt",
     name: chain.name,
-    async transcribe(req) {
-      const open = async function* (p: SpeechToText, signal: AbortSignal) {
-        yield await p.transcribe({ ...req, signal });
-      };
-      // No words in the audio is an answer too.
-      for await (const text of chain.run({ open, answers: () => true, signal: req.signal, ms: STT_TIMEOUT_MS })) return text;
-      return "";
-    },
+    // No words in the audio is an answer too.
+    transcribe: (req) => chain.race((p, signal) => p.transcribe({ ...req, signal }), req.signal),
   };
 }
 

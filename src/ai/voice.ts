@@ -3,7 +3,7 @@
 import { CALL_RATE, dbfs, encodeWav, fade, FRAME_MS, FRAME_SAMPLES, Framer, Leveller, Resampler, rms, STT_RATE, toInt16 } from "./audio.js";
 import { guard, statusOf, STT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS, within } from "./flow.js";
 import { Speakers } from "./mind.js";
-import { isBackchannel, SentenceChunker, speakable } from "./text.js";
+import { isBackchannel, isInvented, SentenceChunker, speakable } from "./text.js";
 import { Ear, energyDetector, type VoiceDetector } from "./turns.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentUser, type SpeechToText, type TextToSpeech } from "./types.js";
 
@@ -30,6 +30,22 @@ export interface ThinkRequest {
   endCall: () => void;
   /** In a group: the name in front of what `user` said. */
   asker?: string;
+  /** Called before a tool runs: what was said so far is spoken now instead of after the tool. */
+  onTool?: () => Promise<boolean>;
+}
+
+/** Where the time between the end of a question and the start of its answer went, in milliseconds. */
+export interface TurnTiming {
+  /** From the last word of the caller to the first sound of the agent. */
+  totalMs: number;
+  /** From the last word until the turn was over: the pause, and speech to text if it took longer. */
+  listenMs: number;
+  /** The last request to speech to text. It usually runs during the pause. */
+  sttMs: number;
+  /** From the end of the turn to the first sentence of the model. */
+  thinkMs: number;
+  /** From the first sentence to its first sound. */
+  speakMs: number;
 }
 
 export interface VoiceOptions {
@@ -45,6 +61,11 @@ export interface VoiceOptions {
   /** Earlier chat messages of the same conversation. */
   history: AgentMessage[];
   detector?: () => VoiceDetector;
+  /** Said once when an answer takes long, for example "One moment, please." Several take turns. */
+  filler?: string | string[];
+  /** Sound of fixed sentences, shared by the calls of an agent. */
+  sounds?: SoundCache;
+  onTurn?: (timing: TurnTiming, user: AgentUser) => void;
   onError: (e: AgentError) => void;
 }
 
@@ -56,14 +77,60 @@ const STT_LIMITED_MS = 60_000;
 const MAX_FAILURES = 3;
 const FOLLOW_UP_MS = 10_000;
 const HISTORY_LIMIT = 100;
+/** A reply waits this long for somebody whose words are not known yet, then asks speech to text whether there are any. */
+const HOLD_PROBE_MS = 1_500;
+/** Nothing recognised after this time: it is noise, and the agent speaks. */
+const HOLD_MAX_MS = 4_000;
+/** Whoever starts to talk this soon after the greeting began has not heard it yet. */
+const CROSSING_MS = 700;
+const FILLER_MS = 700;
+const MAX_SOUNDS = 24;
+/** Below this peak nobody hears anything. Some voices return such audio for a single short word. */
+const AUDIBLE = 0.005;
+/** What stays of the silence before the first word. */
+const LEAD_IN = Math.round(0.04 * CALL_RATE);
+const SPEAK_ATTEMPTS = 3;
 const FALLBACK = "Sorry, I had a problem. Could you say that again, please?";
 /** How much speech it takes to interrupt the agent. */
 const BARGE_IN_MS = { off: Infinity, low: 500, normal: 250, high: 150 } as const;
+
+/** The greeting, the fillers and the fallback are the same in every call: they are made once, and then play at once. */
+export class SoundCache {
+  private readonly made = new Map<string, Float32Array[]>();
+
+  get(key: string): Float32Array[] | undefined {
+    const sound = this.made.get(key);
+    if (sound) {
+      this.made.delete(key);
+      this.made.set(key, sound);
+    }
+    return sound;
+  }
+
+  set(key: string, sound: Float32Array[]): void {
+    this.made.set(key, sound);
+    if (this.made.size > MAX_SOUNDS) this.made.delete(this.made.keys().next().value!);
+  }
+}
 
 interface Segment {
   text: string;
   frames: Int16Array[];
   done: boolean;
+  filler?: boolean;
+}
+
+interface Listener {
+  ear: Ear;
+  user: AgentUser;
+  /** The reply waits for this person, since `heldAt`. */
+  holding: boolean;
+  heldAt: number;
+  during: Reply | null;
+  /** The greeting that this turn began before. It is not interrupted by "Hello?". */
+  before: Reply | null;
+  /** A sound that does not end comes from here. The agent does not wait for it. */
+  ignored: boolean;
 }
 
 /** One reply: its sentences, their sound, and how far it was played. */
@@ -77,10 +144,13 @@ class Reply {
   closed = false;
   failed = false;
   endCall = false;
+  greeting = false;
+  timing: { spokeUntil: number; over: number; sttMs: number; text?: number } | null = null;
   /** Set while playback is stopped because somebody talks. */
   held = false;
   clearing: Promise<void> | null = null;
   audible = false;
+  audibleSince = 0;
   segment = 0;
   frame = 0;
   private fadeIn = false;
@@ -91,8 +161,14 @@ class Reply {
     return this.controller.signal;
   }
 
-  add(text: string): void {
-    this.segments.push({ text, frames: [], done: false });
+  /** Something of the answer itself is there. */
+  get answered(): boolean {
+    return this.segments.some((s) => !s.filler);
+  }
+
+  add(text: string, filler = false): void {
+    if (this.timing) this.timing.text ??= performance.now();
+    this.segments.push({ text, frames: [], done: false, filler });
     this.poke();
   }
 
@@ -106,6 +182,7 @@ class Reply {
     this.sent.push([this.segment, this.frame]);
     if (this.sent.length > 200) this.sent.shift();
     this.frame++;
+    if (!this.audible) this.audibleSince = performance.now();
     this.audible = true;
     if (!this.fadeIn) return f;
     this.fadeIn = false;
@@ -163,7 +240,7 @@ class Reply {
 export class VoiceSession {
   readonly transcript: TranscriptEntry[] = [];
   private readonly history: AgentMessage[];
-  private readonly ears = new Map<string, { ear: Ear; user: AgentUser; holding: boolean; during: Reply | null }>();
+  private readonly ears = new Map<string, Listener>();
   private readonly leveller = new Leveller();
   private primed = false;
   private settings!: AgentSettings;
@@ -178,6 +255,7 @@ export class VoiceSession {
   private failures = 0;
   /** After a 429 from speech to text, turns are transcribed once instead of also during pauses. */
   private sttLimitedUntil = 0;
+  private sttMs = 0;
   private checkIns = 0;
   private quietSince = 0;
   private lastReplyAt = -Infinity;
@@ -187,9 +265,14 @@ export class VoiceSession {
   private stopped = false;
   private n = 0;
   private readonly controller = new AbortController();
+  private readonly sounds: SoundCache;
+  private readonly fillers: string[];
+  private filled = 0;
 
   constructor(private readonly o: VoiceOptions) {
     this.history = [...o.history];
+    this.sounds = o.sounds ?? new SoundCache();
+    this.fillers = [o.filler ?? []].flat().map((f) => speakable(f)).filter(Boolean);
   }
 
   /** Starts listening. */
@@ -198,7 +281,7 @@ export class VoiceSession {
     if (this.stopped) return;
     this.quietSince = performance.now();
     this.timer = setInterval(() => this.tick(), FRAME_MS);
-    void this.prepareFallback();
+    void this.prepare();
   }
 
   /** Greets the caller. In a group call the agent waits until it is spoken to. */
@@ -210,7 +293,7 @@ export class VoiceSession {
     const before = this.o.history.length ? " The messages above are from your earlier chat with this person." : "";
     this.note(`[The call has connected.${before} Greet the caller.]`);
     const greeting = this.settings.greeting?.trim();
-    this.respond(greeting ? { say: greeting } : { instead: "Hello! How can I help you?" });
+    this.respond({ ...(greeting ? { say: greeting } : { instead: "Hello! How can I help you?" }), greeting: true });
   }
 
   hear(stream: string, user: AgentUser, frame: Int16Array, timestamp: number): void {
@@ -245,7 +328,7 @@ export class VoiceSession {
 
   // ---------------------------------------------------------------- listening
 
-  private earOf(stream: string, user: AgentUser) {
+  private earOf(stream: string, user: AgentUser): Listener {
     const known = this.ears.get(stream);
     if (known) return known;
     const ear = new Ear({
@@ -255,21 +338,28 @@ export class VoiceSession {
       early: () => performance.now() >= this.sttLimitedUntil,
       onStart: () => {
         e.during = this.reply;
+        const g = this.reply?.greeting ? this.reply : null;
+        e.before = g && (!g.audible || performance.now() - g.audibleSince < CROSSING_MS) ? g : null;
         this.quietSince = performance.now();
       },
       onVoice: (ms) => {
         const r = this.reply;
         // Before the first sound nothing is lost by waiting; afterwards it takes more than a short noise.
-        if (r && !e.holding && (!r.audible || ms >= BARGE_IN_MS[this.settings.interruptions ?? "normal"])) {
+        if (r && !e.holding && !e.ignored && e.before !== r && (!r.audible || ms >= BARGE_IN_MS[this.settings.interruptions ?? "normal"])) {
           e.during ??= r;
           e.holding = true;
+          e.heldAt = performance.now();
           this.hold(r);
         }
       },
-      onEnd: (text) => {
+      onEnd: (text, how, quietMs) => {
+        const now = performance.now();
+        const turn = { during: e.during, before: e.before, ignored: e.ignored || how !== "pause", timing: { spokeUntil: now - quietMs, over: now, sttMs: this.sttMs } };
+        e.during = e.before = null;
+        e.ignored = how !== "pause";
         this.busy++;
         this.work = this.work
-          .then(() => this.take(e, text))
+          .then(() => this.take(e, text, turn))
           .catch((err: unknown) => this.o.onError(new AgentError("internal", "The call could not process what was said", { cause: err })))
           .finally(() => {
             this.busy--;
@@ -277,7 +367,7 @@ export class VoiceSession {
           });
       },
     });
-    const e = { ear, user, holding: false, during: null as Reply | null };
+    const e: Listener = { ear, user, holding: false, heldAt: 0, during: null, before: null, ignored: false };
     this.ears.set(stream, e);
     return e;
   }
@@ -286,9 +376,12 @@ export class VoiceSession {
     const wav = encodeWav(pcm, STT_RATE);
     for (let attempt = 0; ; attempt++) {
       const timeout = new AbortController();
+      const began = performance.now();
       const either = AbortSignal.any([signal, timeout.signal]);
       try {
-        return await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, signal: either }), { signal, ms: STT_TIMEOUT_MS });
+        const text = await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, signal: either }), { signal, ms: STT_TIMEOUT_MS });
+        this.sttMs = performance.now() - began;
+        return isInvented(text) ? "" : text;
       } catch (err) {
         if (signal.aborted) throw err;
         const limited = statusOf(err) === 429;
@@ -304,9 +397,8 @@ export class VoiceSession {
   }
 
   /** Somebody finished talking. Runs one at a time. */
-  private async take(e: { user: AgentUser; holding: boolean; during: Reply | null }, text: string | null): Promise<void> {
-    const { during } = e;
-    e.during = null;
+  private async take(e: Listener, text: string | null, turn: Pick<Listener, "during" | "before" | "ignored"> & { timing: Reply["timing"] }): Promise<void> {
+    const { during, before } = turn;
     e.holding = false;
     if (this.stopped) return;
     const said = text?.trim() ?? "";
@@ -319,7 +411,16 @@ export class VoiceSession {
       this.checkIns = 0;
       this.lastUser = e.user;
     }
-    if (r?.audible && this.settings.interruptions === "off") {
+    if (said && before) {
+      // Said before the greeting was heard. "Hello?" is answered by the greeting; a question is answered after it.
+      const asked = this.said(said, false, e.user);
+      if (said.split(/\s+/).length > 2 && (!this.o.group || this.named(said))) {
+        if (this.reply) this.queue(e.user, asked);
+        else this.respond({ user: e.user, timing: turn.timing });
+      }
+      return this.release();
+    }
+    if (r?.audible && (turn.ignored || this.settings.interruptions === "off")) {
       if (said) this.queue(e.user, this.said(said, false, e.user));
       return this.release();
     }
@@ -337,7 +438,7 @@ export class VoiceSession {
     }
     if (said) {
       this.said(said, false, e.user);
-      if (named) this.respond({ user: e.user });
+      if (named) this.respond({ user: e.user, timing: turn.timing });
     } else if (!this.o.group) {
       // Transcribing failed: ask again instead of staying silent.
       this.failures++;
@@ -384,7 +485,17 @@ export class VoiceSession {
 
   private tick(): void {
     const now = performance.now();
-    for (const { ear } of this.ears.values()) ear.tick(now);
+    for (const e of this.ears.values()) {
+      e.ear.tick(now);
+      if (!e.holding || !e.ear.talking || e.ear.heard) continue;
+      if (now - e.heldAt >= HOLD_MAX_MS) {
+        e.holding = false;
+        e.ignored = true;
+        this.release();
+      } else if (now - e.heldAt >= HOLD_PROBE_MS) {
+        e.ear.probe();
+      }
+    }
     const r = this.reply;
     if (r) {
       r.poke();
@@ -392,17 +503,27 @@ export class VoiceSession {
         while (this.playedUntil < now + AHEAD_MS) {
           const f = r.next();
           if (!f) break;
+          this.report(r, now);
           this.o.line.send(f, Math.min(127, Math.round(-dbfs(rms(f, 32768)))));
           this.playedUntil = Math.max(now, this.playedUntil) + FRAME_MS;
         }
         if (r.finished && now >= this.playedUntil) this.finish(r);
       }
       this.quietSince = now;
-    } else if (this.busy || [...this.ears.values()].some((e) => e.ear.talking)) {
+    } else if (this.busy || [...this.ears.values()].some((e) => e.ear.talking && !e.ignored)) {
       this.quietSince = now;
     } else if (this.started && !this.o.group && now - this.quietSince > IDLE_MS) {
       this.checkIn();
     }
+  }
+
+  private report(r: Reply, now: number): void {
+    const t = r.timing;
+    if (!t || !r.user) return;
+    r.timing = null;
+    const text = t.text ?? now;
+    const [totalMs, listenMs, sttMs, thinkMs, speakMs] = [now - t.spokeUntil, t.over - t.spokeUntil, t.sttMs, text - t.over, now - text].map(Math.round) as [number, number, number, number, number];
+    this.o.onTurn?.({ totalMs, listenMs, sttMs, thinkMs, speakMs }, r.user);
   }
 
   private finish(r: Reply): void {
@@ -437,19 +558,26 @@ export class VoiceSession {
   // ---------------------------------------------------------------- answering
 
   /** `say` speaks a fixed text. `instead` replaces the fallback text if the model fails. */
-  private respond(how: { say?: string; instead?: string; endCall?: boolean; failed?: boolean; user?: AgentUser }): void {
+  private respond(how: { say?: string; instead?: string; endCall?: boolean; failed?: boolean; greeting?: boolean; user?: AgentUser; timing?: Reply["timing"] }): void {
     const user = how.user ?? (how.say === undefined ? this.lastUser : null);
     // One person's answer covers everything they said.
     if (user) this.queued.delete(user.id);
     const r = new Reply(user);
     r.endCall = how.endCall ?? false;
     r.failed = how.failed ?? false;
+    r.greeting = how.greeting ?? false;
+    r.timing = how.timing ?? null;
     this.reply = r;
     // Somebody may already be talking again.
     for (const e of this.ears.values()) {
-      if (e.ear.talking) {
+      if (e.ear.talking && !e.ignored) {
         e.during = r;
+        if (r.greeting) {
+          e.before = r;
+          continue;
+        }
         e.holding = true;
+        e.heldAt = performance.now();
         r.held = true;
       }
     }
@@ -476,21 +604,32 @@ export class VoiceSession {
       const text = speakable(sentence);
       if (!r.closed && /[\p{L}\p{N}]/u.test(text)) r.add(text);
     };
+    const fill = () => {
+      if (this.fillers.length && !r.segments.length && !r.closed && !r.signal.aborted) r.add(this.fillers[this.filled++ % this.fillers.length]!, true);
+    };
+    const slow = how.say === undefined && r.user && !r.greeting ? setTimeout(fill, FILLER_MS) : undefined;
     try {
       this.settings = await this.o.settings();
       const chunker = new SentenceChunker();
       if (how.say !== undefined) {
         for (const s of chunker.push(how.say)) add(s);
       } else {
-        const req = { messages: this.history.slice(-HISTORY_LIMIT), user: r.user!, asker: this.o.group ? this.speakers.label(r.user!) : undefined, signal: r.signal, endCall: () => void (r.endCall = true) };
+        const onTool = async () => {
+          for (const s of chunker.flush()) add(s);
+          fill();
+          return true;
+        };
+        const req = { onTool, messages: this.history.slice(-HISTORY_LIMIT), user: r.user!, asker: this.o.group ? this.speakers.label(r.user!) : undefined, signal: r.signal, endCall: () => void (r.endCall = true) };
         for await (const piece of this.o.think(req)) for (const s of chunker.push(piece)) add(s);
       }
       for (const s of chunker.flush()) add(s);
-      if (!r.segments.length && !r.closed && !r.endCall && !r.signal.aborted) throw new AgentError("llm_failed", "The model returned no text");
+      if (!r.answered && !r.closed && !r.endCall && !r.signal.aborted) throw new AgentError("llm_failed", "The model returned no text");
     } catch (err) {
       if (r.signal.aborted) return;
       this.fail(r, err instanceof AgentError ? err : new AgentError("llm_failed", "The model failed", { cause: err }));
-      if (!r.segments.length) add(how.instead ?? (this.settings.fallback?.trim() || FALLBACK));
+      if (!r.answered) add(how.instead ?? (this.settings.fallback?.trim() || FALLBACK));
+    } finally {
+      clearTimeout(slow);
     }
     r.closed = true;
     r.poke();
@@ -535,22 +674,71 @@ export class VoiceSession {
 
   private async *speak(text: string, signal: AbortSignal): AsyncGenerator<Float32Array> {
     const s = this.settings;
-    for (let attempt = 0; ; attempt++) {
+    const key = this.isFixed(text) ? JSON.stringify([text, s.voice, s.language, s.speed]) : null;
+    const ready = key && this.sounds.get(key);
+    if (ready) {
+      yield* ready;
+      return;
+    }
+    for (let attempt = 1; ; attempt++) {
+      const made: Float32Array[] = [];
       let any = false;
+      let lead = new Float32Array(0);
+      // Silence before the first word only makes the caller wait.
+      const heard = (x: Float32Array): Float32Array | null => {
+        if (!any) {
+          const start = x.findIndex((v) => Math.abs(v) > AUDIBLE);
+          const all = new Float32Array(lead.length + x.length);
+          all.set(lead);
+          all.set(x, lead.length);
+          if (start < 0) {
+            lead = all.slice(-LEAD_IN);
+            return null;
+          }
+          x = all.slice(Math.max(0, lead.length + start - LEAD_IN));
+          any = true;
+        }
+        if (key) made.push(x);
+        return x;
+      };
       let resampler: Resampler | null = null;
       try {
         const req = { text, voice: s.voice ?? undefined, language: s.language ?? undefined, speed: s.speed ?? undefined };
         for await (const a of guard((sig) => this.o.tts.speak({ ...req, signal: sig }), { signal, ms: TTS_TIMEOUT_MS })) {
           if (!a.samples.length) continue;
           resampler ??= new Resampler(a.sampleRate, CALL_RATE);
-          any = true;
-          yield resampler.push(a.samples);
+          const x = heard(resampler.push(a.samples));
+          if (x) yield x;
         }
         if (!resampler) throw new AgentError("tts_failed", "The text to speech provider returned no audio");
-        yield resampler.flush();
+        const rest = heard(resampler.flush());
+        if (rest) yield rest;
+        if (any) {
+          if (key) this.sounds.set(key, made);
+          return;
+        }
+        if (attempt < SPEAK_ATTEMPTS) continue;
+        // One lost sentence is better than the end of the answer.
+        this.o.onError(new AgentError("tts_failed", "The text to speech provider returned silence"));
         return;
       } catch (err) {
-        if (signal.aborted || any || attempt || err instanceof TimeoutError) throw err;
+        if (signal.aborted || any || attempt > 1 || err instanceof TimeoutError) throw err;
+      }
+    }
+  }
+
+  private isFixed(text: string): boolean {
+    const fixed = [this.settings.greeting?.trim() ?? "", this.settings.fallback?.trim() || FALLBACK].map(speakable);
+    return this.fillers.includes(text) || fixed.includes(text);
+  }
+
+  private async prepare(): Promise<void> {
+    await this.prepareFallback();
+    for (const text of this.fillers) {
+      try {
+        for await (const _ of this.speak(text, this.controller.signal));
+      } catch {
+        return; // It is made when it is needed.
       }
     }
   }

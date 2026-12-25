@@ -15,6 +15,9 @@ const CONTEXT_TIMEOUT_MS = 10_000;
 const USER_TTL_MS = 5 * 60_000;
 const MAX_USERS = 1_000;
 const TOOL_TIMEOUT_MS = { chat: 120_000, voice: 30_000 } as const;
+/** What a caller's tools returned is kept for the rest of the call: the spoken answers leave most of it out. */
+const MAX_RESULTS = 8;
+const MAX_RESULT_CHARS = 2_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const INTERRUPTED =
@@ -45,6 +48,17 @@ export function mergeSettings(code: Partial<AgentSettings>, portal: Partial<Agen
   out["chatEnabled"] = (code.chatEnabled ?? true) && (portal.chatEnabled ?? true);
   out["callsEnabled"] = (code.callsEnabled ?? true) && (portal.callsEnabled ?? true);
   return out as unknown as AgentSettings;
+}
+
+function brief(value: unknown): string {
+  let s: string | undefined;
+  try {
+    s = typeof value === "string" ? value : JSON.stringify(value);
+  } catch {
+    // Not every value can be written as text.
+  }
+  s ??= String(value);
+  return s.length > MAX_RESULT_CHARS ? `${s.slice(0, MAX_RESULT_CHARS)}… (shortened)` : s;
 }
 
 /** One line without characters that could pass for structure: users choose their own names. */
@@ -98,6 +112,8 @@ export interface MindOptions {
   agentId: string;
   name: () => string;
   brain: Brain;
+  /** The model for calls. */
+  callBrain?: Brain;
   tools: AgentTool[];
   instructions: string;
   context: ContextSource | undefined;
@@ -112,6 +128,8 @@ export class Mind {
   private portalAt = -Infinity;
   private loading: Promise<Partial<AgentSettings>> | null = null;
   private readonly contexts = new Map<string, { value: string; at: number; refreshing: boolean }>();
+  /** Per call and person: in a group, nobody gets to hear what a tool returned for somebody else. */
+  private readonly results = new Map<string, string[]>();
   private readonly users = new Map<string, { user: Promise<AgentUser>; at: number }>();
   private wrongVoice: string | null = null;
 
@@ -170,13 +188,24 @@ export class Mind {
 
   /** Forgets the context of a finished call. */
   forget(callId: string): void {
-    for (const k of this.contexts.keys()) if (k.startsWith(`${callId} `)) this.contexts.delete(k);
+    for (const kept of [this.contexts, this.results]) for (const k of kept.keys()) if (k.startsWith(`${callId} `)) kept.delete(k);
+  }
+
+  private remember(info: TurnInfo, tool: string, args: unknown, result: unknown): void {
+    if (!info.callId) return;
+    const key = `${info.callId} ${info.user.id}`;
+    const kept = this.results.get(key) ?? [];
+    kept.push(`${tool}(${brief(args)}): ${brief(result)}`);
+    if (kept.length > MAX_RESULTS) kept.shift();
+    this.results.delete(key);
+    this.results.set(key, kept);
+    if (this.results.size > MAX_USERS) this.results.delete(this.results.keys().next().value!);
   }
 
   async *reply(r: ReplyRequest): AsyncGenerator<string> {
     const { info, signal } = r;
     const [settings, userContext] = await within(Promise.all([this.settings(), this.context(info)]), { signal, ms: CONTEXT_TIMEOUT_MS * 2 });
-    const system = buildSystem({ channel: info.channel, name: this.o.name(), group: r.group, asker: r.asker, settings, context: this.o.instructions, userContext });
+    const system = buildSystem({ channel: info.channel, name: this.o.name(), group: r.group, asker: r.asker, settings, context: this.o.instructions, userContext, toolResults: info.callId ? this.results.get(`${info.callId} ${info.user.id}`) : undefined });
     const messages = alternate(r.messages);
     let running = 0;
     let usedTool = false;
@@ -200,6 +229,7 @@ export class Mind {
     const tools = this.o.tools.map((t): AgentTool => ({
       ...t,
       execute: async (args, ctx) => {
+        let started = false;
         running++;
         usedTool = true;
         try {
@@ -208,22 +238,31 @@ export class Mind {
             return { error: INTERRUPTED };
           }
           ctx.signal.throwIfAborted();
-          return await this.runTool(t, args, ctx);
+          started = true;
+          const result = await this.runTool(t, args, ctx);
+          this.remember(info, t.name, args, result);
+          return result;
         } catch (e) {
-          if (ctx.signal.aborted) throw e;
+          if (ctx.signal.aborted) {
+            if (started) this.remember(info, t.name, args, "Interrupted before it returned. It may still have taken effect.");
+            throw e;
+          }
           this.o.onError(new AgentError("internal", `The tool "${t.name}" failed`, { cause: e }));
-          return { error: e instanceof TimeoutError ? "The tool did not answer in time. It may still take effect, so do not say that it failed or succeeded." : "The tool failed." };
+          const problem = { error: e instanceof TimeoutError ? "The tool did not answer in time. It may still take effect, so do not say that it failed or succeeded." : "The tool failed." };
+          this.remember(info, t.name, args, problem);
+          return problem;
         } finally {
           running--;
         }
       },
     }));
 
+    const brain = info.channel === "voice" ? (this.o.callBrain ?? this.o.brain) : this.o.brain;
     for (let attempt = 0; ; attempt++) {
       let any = false;
       try {
         const busy = () => running > 0;
-        const model = (s: AbortSignal) => this.o.brain.stream({ ...info, system, messages, tools, toolContext: toolContext(s), signal: s });
+        const model = (s: AbortSignal) => brain.stream({ ...info, system, messages, tools, toolContext: toolContext(s), signal: s });
         const source = (s: AbortSignal) => withoutThinking(guard(model, { signal: s, ms: IDLE_TIMEOUT_MS, busy }));
         for await (const text of guard(source, { signal, ms: TEXT_TIMEOUT_MS[info.channel], busy })) {
           any ||= text.trim() !== "";
@@ -238,7 +277,7 @@ export class Mind {
         // A caller already waited the whole time limit: the spoken fallback now is better than as much silence again.
         if (info.channel === "voice" && e instanceof TimeoutError) throw err;
         // Tools act on the world: never run them twice for one message.
-        if (any || usedTool || this.ownTools || attempt > 0 || err.code !== "llm_failed") throw err;
+        if (any || usedTool || !brain.tools || attempt > 0 || err.code !== "llm_failed") throw err;
       }
     }
   }
