@@ -3,7 +3,8 @@
 import { AppState, type AppStateStatus } from "react-native";
 import { Chat, type ChatOptions, type PersistenceAdapter } from "../core/index.js";
 
-// Metro resolves optional peers through require(); missing ones throw and are skipped.
+// Metro treats a literal require() directly inside a try block as optional: a missing package does not fail the app
+// build, it throws here at run time. tsup.config.ts keeps these calls literal in dist.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 declare const require: (id: string) => any;
 
@@ -70,6 +71,9 @@ export function createChat(opts: RnChatOptions): Chat {
   return chat;
 }
 
+const notInstalled = (what: string, pkg: string, cause: unknown) =>
+  new Error(`${what} needs ${pkg}. Install it and rebuild the app (Expo: npx expo install ${pkg}). Cause: ${(cause as Error)?.message ?? cause}`);
+
 /** The parts of a react-native-mmkv instance we use: v2/v3 have `delete`, v4 renamed it to `remove`. */
 export interface MMKVLike {
   getString(key: string): string | undefined;
@@ -85,7 +89,13 @@ export interface MMKVLike {
 export function mmkvPersistence(idOrInstance: string | MMKVLike = "byotalk"): PersistenceAdapter {
   let store: MMKVLike;
   if (typeof idOrInstance === "string") {
-    const mmkv = require("react-native-mmkv");
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let mmkv: any;
+    try {
+      mmkv = require("react-native-mmkv");
+    } catch (err) {
+      throw notInstalled("mmkvPersistence()", "react-native-mmkv", err);
+    }
     store = typeof mmkv.createMMKV === "function" ? mmkv.createMMKV({ id: idOrInstance }) : new mmkv.MMKV({ id: idOrInstance });
   } else store = idOrInstance;
   return {
@@ -97,7 +107,13 @@ export function mmkvPersistence(idOrInstance: string | MMKVLike = "byotalk"): Pe
 
 /** Persistence with @react-native-async-storage/async-storage. */
 export function asyncStoragePersistence(): PersistenceAdapter {
-  const AsyncStorage = require("@react-native-async-storage/async-storage").default;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let AsyncStorage: any;
+  try {
+    AsyncStorage = require("@react-native-async-storage/async-storage").default;
+  } catch (err) {
+    throw notInstalled("asyncStoragePersistence()", "@react-native-async-storage/async-storage", err);
+  }
   return {
     get: (k) => AsyncStorage.getItem(k),
     set: (k, v) => AsyncStorage.setItem(k, v),

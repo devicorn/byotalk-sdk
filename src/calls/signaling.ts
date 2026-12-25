@@ -4,6 +4,9 @@ import type { WebSocketCtor, WebSocketLike } from "../core/transport.js";
 
 type Pending = { resolve: (d: Record<string, unknown>) => void; reject: (e: ChatError) => void; timer: ReturnType<typeof setTimeout> };
 
+/** `wss:` anywhere, `ws:` only to this machine. A pattern, because React Native's own URL class cannot read `ws:` hosts. */
+export const isSafeMediaUrl = (url: string): boolean => /^(?:wss:\/\/[^/?#\s]|ws:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$))/i.test(url);
+
 export class Signaling {
   private ws: WebSocketLike | null = null;
   private n = 0;
@@ -20,9 +23,8 @@ export class Signaling {
 
   open(url: string, timeoutMs = 10_000): Promise<void> {
     // The join frame carries the call token: never over cleartext except to a local development server.
-    const u = new URL(url);
-    if (u.protocol !== "wss:" && !(u.protocol === "ws:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) {
-      return Promise.reject(new ChatError({ code: "invalid_request", type: "invalid_request", message: `Refusing insecure media server URL ${u.origin}` }));
+    if (!isSafeMediaUrl(url)) {
+      return Promise.reject(new ChatError({ code: "invalid_request", type: "invalid_request", message: `Refusing insecure media server URL ${url.split(/[?#]/)[0]}` }));
     }
     return new Promise((resolve, reject) => {
       const ws = new this.WS(`${url.replace(/\/$/, "")}/v1/call`, ["call.v1"]);

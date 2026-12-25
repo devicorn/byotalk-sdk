@@ -1,0 +1,5 @@
+# Builds the Kotlin SDK in android/ when an app asks JitPack for a tag of this repository.
+jdk:
+  - openjdk17
+install:
+  - cd android && ./gradlew publishToMavenLocal -x test

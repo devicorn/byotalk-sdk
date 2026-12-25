@@ -1,9 +1,10 @@
 // Chat and Conversation state with the REST client stubbed: summaries follow metadata changes, hasOlder follows
-// the server's hasMore, and a runtime without crypto.getRandomValues fails at construction.
+// the server's hasMore, and a runtime without crypto.getRandomValues works.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Chat } from "../../src/core/chat.js";
 import { Conversation } from "../../src/core/conversation.js";
 import type { ConversationSummary } from "../../src/core/types.js";
+import { uuidv7 } from "../../src/core/util.js";
 
 class WS {}
 const newChat = () => new Chat({ env: "env_1", token: "dev:alice", WebSocket: WS as never });
@@ -26,9 +27,14 @@ describe("Chat", () => {
     expect(internals.summaries.get("c_1")).toMatchObject({ name: "New", metadata: { queue: "assigned" } });
   });
 
-  it("fails at construction, naming the polyfill, when crypto.getRandomValues is missing (Hermes)", () => {
-    vi.stubGlobal("crypto", {});
-    expect(newChat).toThrow(/react-native-get-random-values/);
+  it("needs no polyfill when crypto.getRandomValues is missing (Hermes)", () => {
+    for (const crypto of [undefined, {}]) {
+      vi.stubGlobal("crypto", crypto);
+      expect(newChat).not.toThrow();
+      const ids = Array.from({ length: 5_000 }, () => uuidv7());
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    }
   });
 });
 

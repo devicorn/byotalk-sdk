@@ -241,14 +241,6 @@ export class Chat {
   constructor(opts: ChatOptions) {
     if (!opts?.env) throw new ChatError({ code: "invalid_request", type: "invalid_request", message: "env is required" });
     if (!opts.token) throw new ChatError({ code: "invalid_request", type: "invalid_request", message: "token is required" });
-    // Message ids are UUIDs made with Web Crypto; Hermes (React Native) has no crypto.getRandomValues.
-    if (typeof globalThis.crypto?.getRandomValues !== "function") {
-      throw new ChatError({
-        code: "invalid_request",
-        type: "invalid_request",
-        message: "crypto.getRandomValues is missing. On React Native install react-native-get-random-values and import it first in your entry file",
-      });
-    }
     if (typeof opts.token === "string" && opts.token.startsWith("sk_")) {
       throw new ChatError({ code: "invalid_request", type: "invalid_request", message: SECRET_KEY_MESSAGE });
     }

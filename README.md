@@ -8,9 +8,10 @@ npm i byotalk
 
 | Import | Runs in | What it is |
 |---|---|---|
-| `byotalk` | Browser, React Native, Node 22+ | Realtime client (≈ 9 KB gzip, zero dependencies) |
+| `byotalk` | Browser, React Native, Node 22+ | Realtime client (≈ 13 KB gzip, loads no other package) |
 | `byotalk/react-native` | React Native (bare + Expo) | App lifecycle, network changes, MMKV/AsyncStorage persistence |
-| `byotalk/calls` | Browser, React Native (with `react-native-webrtc`) | Voice and video calls (1:1 and group, screen share) on mediasoup-client |
+| `byotalk/calls` | Browser | Voice and video calls (1:1 and group, screen share) on mediasoup-client |
+| [`byotalk-react-native-calls`](packages/react-native-calls/) | React Native (bare + Expo) | A separate package: the same calls, with the native code, permissions, a video view and hooks |
 | `byotalk/server` | Node 22+ | Token signing, REST client, webhook verification |
 | `npx -p byotalk -p pg byotalk db migrate` | Node 22+ | Creates the ByoTalk tables in your PostgreSQL, MySQL/MariaDB or MongoDB (the driver, `pg`, `mysql2` or `mongodb`, is not installed with `byotalk`) |
 
@@ -50,20 +51,25 @@ Never put a secret key in client code.
 ## React Native
 
 ```bash
-npm i byotalk react-native-get-random-values
-# optional: @react-native-community/netinfo (reconnect when the network returns), react-native-mmkv or
-# @react-native-async-storage/async-storage (unsent messages survive a restart)
+npm i byotalk              # React Native CLI
+npx expo install byotalk   # Expo
 ```
 
 ```ts
-import "react-native-get-random-values"; // first, in your entry file: Hermes has no crypto.getRandomValues
-import { createChat, mmkvPersistence } from "byotalk/react-native";
+import { createChat } from "byotalk/react-native";
 
-const chat = createChat({ env: "env_…", token: getToken, persistence: mmkvPersistence() });
-await chat.connect(); // also starts the AppState/NetInfo listeners; disconnect() removes them
+const chat = createChat({ env: "env_…", token: getToken });
+await chat.connect(); // also follows the app state; disconnect() stops that
 ```
 
-Message ids are UUIDs made with `crypto.getRandomValues`. Without the polyfill `createChat()` throws an error naming it (on Expo you can instead set `globalThis.crypto = { getRandomValues }` with `getRandomValues` from `expo-crypto`). `mmkvPersistence()` works with react-native-mmkv v2, v3 and v4, or pass your own instance: `mmkvPersistence(storage)`. On sign-out call `await chat.clearLocalData()` then `await chat.disconnect()`; create a new chat for the next user.
+There is nothing else to set up: no polyfill, no native code. Two optional packages are used when you install them:
+
+- `@react-native-community/netinfo`: reconnects as soon as the network returns.
+- `react-native-mmkv` or `@react-native-async-storage/async-storage`: unsent messages survive a restart. Pass `persistence: mmkvPersistence()` or `persistence: asyncStoragePersistence()`, both from `byotalk/react-native`.
+
+`mmkvPersistence()` works with react-native-mmkv v2, v3 and v4, or pass your own instance: `mmkvPersistence(storage)`. On sign-out call `await chat.clearLocalData()` then `await chat.disconnect()`; create a new chat for the next user.
+
+Voice and video: see [Calls in React Native](#calls-in-react-native).
 
 ## Guarantees
 
@@ -110,10 +116,6 @@ Viewers rejoin automatically after a reconnect. See the [livestream guide](https
 
 ## Calls
 
-```bash
-npm i byotalk mediasoup-client   # mediasoup-client is an optional peer dependency, needed only for byotalk/calls
-```
-
 ```ts
 import { CallClient } from "byotalk/calls";
 
@@ -135,11 +137,37 @@ await call.startScreenShare();
 await call.leave(); // a 1:1 call ends for both
 ```
 
-Media goes through ByoTalk's own media server (an SFU) and TURN server, encrypted in transit (DTLS-SRTP); calls are not end-to-end encrypted and are never recorded. Reconnection after network changes is automatic. `mediasoup-client` is used only by `byotalk/calls` (install it yourself); importing `byotalk` does not load it.
+Media goes through ByoTalk's own media server (an SFU) and TURN server, encrypted in transit (DTLS-SRTP); calls are not end-to-end encrypted and are never recorded. Reconnection after network changes is automatic. `mediasoup-client` is loaded only by `byotalk/calls`; importing `byotalk` does not load it.
 
-React Native: install `react-native-webrtc`, call its `registerGlobals()` first, and pass its `mediaDevices` (`new CallClient(chat, { mediaDevices })`); Expo needs a development build. Not yet tested on devices; no CallKit / ConnectionService yet.
+### Calls in React Native
 
-Tested: integration tests against the server, and real-Chromium tests (`pnpm test:browser`) including TURN relay. Not yet verified: Firefox, Safari, React Native devices, the hosted service.
+```bash
+npx expo install byotalk byotalk-react-native-calls   # Expo SDK 54 or later
+npx expo run:ios                                      # or run:android; calls do not work in Expo Go
+```
+
+```tsx
+import { CallVideo, createCalls, useCall, useCurrentCall } from "byotalk-react-native-calls";
+
+const calls = createCalls(chat);      // once, after createChat()
+const call = useCurrentCall(calls);   // in a component: incoming, outgoing or active call
+const view = useCall(call);           // { state, info, participants, localMedia }
+// <CallVideo participant={p} style={{ flex: 1 }} />
+```
+
+The package brings WebRTC, the camera and microphone permissions, a video view and hooks. The call API is the same as in the browser.
+
+On Expo SDK 52 and 53, also install `react-native-webrtc`. With the React Native CLI:
+
+```bash
+npm i byotalk byotalk-react-native-calls react-native-webrtc
+npx byotalk-react-native-calls   # adds the permissions to Info.plist and AndroidManifest.xml
+cd ios && pod install
+```
+
+There is no CallKit, ConnectionService or VoIP push yet.
+
+Tested: integration tests against the server, and real-Chromium tests (`pnpm test:browser`) including TURN relay. React Native chat and calls ran in an Expo 58 app and a React Native CLI 0.89 app, each on an iOS simulator and an Android emulator. Not yet verified: physical phones, Firefox, Safari, the hosted service.
 
 Types: `CallClient`, `Call`, `CallInfo`, `Participant`, `CallState`, `CallStats` (exported from `byotalk/calls`); source in [`src/calls/`](src/calls/). Maintainers: the full API, states, events and errors are in `docs/09-SDK-DESIGN.md` §9 and the architecture and media protocol in `docs/19-CALLS.md` of the `byotalk-server` repository.
 

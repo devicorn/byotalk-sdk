@@ -1,0 +1,48 @@
+{
+  "name": "byotalk-react-native-calls",
+  "version": "0.1.0",
+  "description": "Voice and video calls for ByoTalk on React Native and Expo: WebRTC, permissions and video view included.",
+  "license": "MIT",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devicorn/byotalk-sdk.git",
+    "directory": "packages/react-native-calls"
+  },
+  "files": [
+    "dist",
+    "!dist/*.d.cts",
+    "app.plugin.js",
+    "native-config.js",
+    "setup.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.js"
+    },
+    "./app.plugin.js": "./app.plugin.js",
+    "./app.plugin": "./app.plugin.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "byotalk-react-native-calls": "setup.js"
+  },
+  "scripts": {
+    "prepack": "cd ../.. && tsup && cp LICENSE packages/react-native-calls/LICENSE"
+  },
+  "dependencies": {
+    "react-native-webrtc": ">=124.0.0"
+  },
+  "peerDependencies": {
+    "byotalk": ">=0.6.0",
+    "react": ">=18",
+    "react-native": ">=0.72"
+  }
+}
