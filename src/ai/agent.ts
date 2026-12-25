@@ -10,7 +10,7 @@ import { SDK_VERSION } from "../core/version.js";
 import type { ChatServer } from "../server/index.js";
 import { resolveLLM } from "./brain.js";
 import { CallLink } from "./call.js";
-import { ChatEngine, type ChatOptions, PAUSED, retry, transient, wait } from "./chat.js";
+import { ChatEngine, type ChatOptions, isGroup, PAUSED, retry, transient, wait } from "./chat.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
 import { resolveSTT, resolveTTS } from "./speech.js";
 import type { VoiceDetector } from "./turns.js";
@@ -18,7 +18,10 @@ import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LL
 import type { TranscriptEntry } from "./voice.js";
 
 export interface CallOptions {
-  /** Also answer calls in group conversations. The agent speaks there only when somebody says its name. Default false. */
+  /**
+   * Also answer calls in group conversations. The agent speaks there only when somebody says its name. Default false.
+   * A group of the agent and one person counts as one-to-one: its calls are answered either way.
+   */
   groups?: boolean;
   /** More calls than this are left to other processes. Default 20. */
   maxConcurrent?: number;
@@ -369,7 +372,7 @@ export class ByotalkAgent {
       RETRY_MS,
       signal,
     );
-    const group = conversation.type !== "direct";
+    const group = conversation.type === "livestream" || isGroup(conversation, userId);
     // Handed over to a person, who may be signed in as this user: let it ring.
     if (signal.aborted || conversation.metadata?.[PAUSED] === true) return null;
     if (!stt || !tts || !settings.callsEnabled || fromAgent || (group && !calls.groups)) {

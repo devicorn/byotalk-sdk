@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- AI agents: a group whose only members are the agent and one person now works like a direct conversation. The agent answers every message, greets on calls and answers its calls without `calls.groups`. Before, it stayed silent on such calls until somebody said its name, which apps that make one group per topic hit on every call.
+
 ## 0.6.0
 
 ### Added
