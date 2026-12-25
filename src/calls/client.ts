@@ -192,11 +192,14 @@ export class CallClient {
   async takeOver(call: Call) {
     const cur = this.current;
     this.current = call;
+    this.chat.transport.busy = true;
     if (cur && cur !== call && cur.state !== "ended") await cur.leave().catch(() => {});
   }
 
   release(call: Call) {
-    if (this.current === call) this.current = null;
+    if (this.current !== call) return;
+    this.current = null;
+    this.chat.transport.busy = false;
   }
 
   devices(): NonNullable<CallOptions["mediaDevices"]> {

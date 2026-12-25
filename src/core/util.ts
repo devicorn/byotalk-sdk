@@ -24,8 +24,30 @@ export function uuidv7(now = Date.now()): string {
 export const backoffDelay = (attempt: number, base = 500, cap = 30_000, rand = Math.random) =>
   Math.floor(rand() * Math.min(cap, base * 2 ** attempt));
 
+export function withTimeout<T>(p: Promise<T>, ms: number, error: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(error()), ms);
+    p.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
+/** What fetch rejects with on abort (React Native has no DOMException). */
+export const abortError = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Handler = (...args: any[]) => void;
+
+/** Calls every listener. A listener that throws neither stops the others nor breaks the SDK loop. */
+export function callAll(listeners: Iterable<Handler>, ...args: unknown[]) {
+  for (const cb of [...listeners]) {
+    try {
+      cb(...args);
+    } catch (err) {
+      // Not thrown again: that would end a Node process or a React Native release app.
+      console.error("[byotalk] A listener threw", err);
+    }
+  }
+}
 
 export class Emitter {
   private handlers = new Map<string, Set<Handler>>();
@@ -38,16 +60,7 @@ export class Emitter {
   }
 
   emit(event: string, ...args: unknown[]) {
-    for (const cb of [...(this.handlers.get(event) ?? [])]) {
-      try {
-        cb(...args);
-      } catch (err) {
-        // A listener error must never break the SDK loop.
-        setTimeout(() => {
-          throw err;
-        });
-      }
-    }
+    callAll(this.handlers.get(event) ?? [], ...args);
   }
 
   listenerCount(event: string) {
@@ -67,7 +80,21 @@ export function tokenExpiry(token: string): number | null {
   }
 }
 
-export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Rejects at once when the signal aborts. */
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const abort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort);
+  });
+}
 
 /**
  * URL path with every interpolated value percent-encoded: an id like "c_1/../../members/u_2" taken from a deep

@@ -59,10 +59,19 @@ export class Conversation {
   private held: { seq: number; e: string; d: WireData }[] = [];
   private catchingUp: Promise<void> | null = null;
   private gapFailures = 0;
+  /** The loaded window can no longer be continued event by event: the next catch-up reloads it. */
+  private stale = false;
+  private reloads = 0;
+  private closed = false;
+  /** Internal: the last catch-up did not finish, so events may be missing. The next sync tries again. */
+  behind = false;
   private catchUpTimer: ReturnType<typeof setTimeout> | null = null;
   removed = false;
   /** True while the server has messages older than the oldest one loaded; loadOlder() pages through them. */
-  hasOlder = false;
+  get hasOlder(): boolean {
+    return this.older || this.messages.trimmed;
+  }
+  private older = false;
   private emittedUnread = 0;
 
   constructor(
@@ -114,25 +123,29 @@ export class Conversation {
 
   /** Loads the latest page (called once when the conversation object is created). */
   async loadLatest(limit = 50) {
-    const page = await this.chat.rest.request<{ data: ServerMessage[]; hasMore: boolean }>("GET", path`/v1/conversations/${this.id}/messages`, { query: { limit } });
+    const page = await this.page({ limit });
     this.messages.upsertMany(page.data.map((m) => toMessage(m)));
-    this.hasOlder = page.hasMore;
-    return page.hasMore;
+    return (this.older = page.hasMore);
+  }
+
+  private page(query: { limit: number; before?: number }) {
+    return this.chat.rest.request<{ data: ServerMessage[]; hasMore: boolean }>("GET", path`/v1/conversations/${this.id}/messages`, { query });
   }
 
   /** Older page before the oldest loaded message. Rejects with HistoryUnavailableError when the customer DB is down. */
   async loadOlder(opts: { limit?: number } = {}): Promise<{ messages: Message[]; hasMore: boolean }> {
     const before = this.messages.oldestSeq;
     if (before === null || before <= 1) {
-      this.hasOlder = false;
+      this.older = false;
       return { messages: [], hasMore: false };
     }
-    const page = await this.chat.rest.request<{ data: ServerMessage[]; hasMore: boolean }>("GET", path`/v1/conversations/${this.id}/messages`, {
-      query: { before, limit: opts.limit ?? 50 },
-    });
+    const reloads = this.reloads;
+    const page = await this.page({ before, limit: opts.limit ?? 50 });
+    // The window was replaced meanwhile: this page does not join up with the new one.
+    if (reloads !== this.reloads) return this.loadOlder(opts);
     const msgs = page.data.map((m) => toMessage(m));
-    this.messages.upsertMany(msgs);
-    this.hasOlder = page.hasMore;
+    this.messages.upsertMany(msgs, true);
+    this.older = page.hasMore;
     return { messages: msgs, hasMore: page.hasMore };
   }
 
@@ -217,9 +230,15 @@ export class Conversation {
     if (!target) return;
     // Optimistic: the badge clears now. The server's read is monotonic, so the ack may be further ahead.
     this.chat.tracker.ownRead(this.id, target);
-    let ack: { lastReadSeq?: number } | undefined;
-    if (this.chat.transport.isOpen) ack = await this.chat.transport.request<{ lastReadSeq?: number }>("read", { cid: this.id, seq: target });
-    else ack = await this.chat.rest.request<{ lastReadSeq?: number }>("POST", path`/v1/conversations/${this.id}/read`, { body: { seq: target } });
+    type Ack = { lastReadSeq?: number } | undefined;
+    const viaRest = () => this.chat.rest.request<Ack>("POST", path`/v1/conversations/${this.id}/read`, { body: { seq: target } });
+    const ack = this.chat.transport.isOpen
+      ? await this.chat.transport.request<Ack>("read", { cid: this.id, seq: target }).catch((err) => {
+          // The socket dropped before the ack. Reading twice is harmless; a lost read brings the badge back.
+          if (err instanceof ChatError && (err.code === "network" || err.code === "timeout")) return viaRest();
+          throw err;
+        })
+      : await viaRest();
     this.chat.noteRead(this.id, Math.max(target, typeof ack?.lastReadSeq === "number" ? ack.lastReadSeq : 0));
   }
 
@@ -293,10 +312,22 @@ export class Conversation {
     if (seq <= this.lastSeq) return;
     if (this.catchingUp || seq > this.lastSeq + 1) {
       this.held.push({ seq, e, d });
-      if (!this.catchingUp) this.catchUp().catch(() => {}); // failures reschedule themselves
+      if (!this.catchingUp && !this.catchUpTimer) this.catchUp().catch(() => {}); // failures reschedule themselves
       return;
     }
     this.apply(seq, e, d);
+    if (this.held.length) this.drain();
+  }
+
+  /** Applies the held events that are next in order. True when a gap is left. */
+  private drain(): boolean {
+    const held = this.held.sort((a, b) => a.seq - b.seq);
+    this.held = [];
+    for (const h of held) {
+      if (h.seq === this.lastSeq + 1) this.apply(h.seq, h.e, h.d);
+      else if (h.seq > this.lastSeq) this.held.push(h);
+    }
+    return this.held.length > 0;
   }
 
   private apply(seq: number, e: string, d: WireData) {
@@ -349,62 +380,105 @@ export class Conversation {
     }
   }
 
-  /** Fetches events after lastSeq (and applies held live events); 410 → reload the latest page. */
+  /** Fetches events after lastSeq and applies the held live events; reloads the latest page when that cannot work. */
   catchUp(): Promise<void> {
     if (this.catchingUp) return this.catchingUp;
+    if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = null;
     this.catchingUp = (async () => {
       try {
-        for (;;) {
-          const before = this.lastSeq;
-          const page = await this.chat.rest.request<{ data: { seq: number; type: string; [k: string]: unknown }[]; hasMore: boolean }>(
-            "GET",
-            path`/v1/conversations/${this.id}/events`,
-            { query: { after: this.lastSeq, limit: 200 } },
-          );
-          for (const ev of page.data) {
-            const { seq, type, ...d } = ev;
-            if (seq === this.lastSeq + 1) this.apply(seq, type, d);
+        if (!this.stale) {
+          try {
+            await this.fetchEvents();
+            // A gap the server does not fill (yet) counts as a failure: never ask again without a pause.
+            if (this.held.length && ++this.gapFailures >= 3) this.stale = true;
+          } catch (err) {
+            if (!(err instanceof ChatError && err.code === "resync_required") && ++this.gapFailures < 3) throw err;
+            this.stale = true;
           }
-          if (!page.hasMore || this.lastSeq === before) break; // no progress: never spin
         }
-        this.gapFailures = 0;
+        if (this.stale) await this.reload();
+        this.behind = this.drain();
+        if (!this.behind) this.gapFailures = 0;
       } catch (err) {
-        if (err instanceof ChatError && err.code === "resync_required") await this.resync();
-        else if (++this.gapFailures >= 3) await this.resync();
-        else {
-          this.scheduleCatchUp();
-          throw err;
+        this.behind = true;
+        // Not a member any more, deleted, signed out: asking again cannot help.
+        if (err instanceof ChatError && !err.retryable) {
+          this.held = [];
+          this.gapFailures = 0;
+          this.behind = false;
         }
+        throw err;
       } finally {
         this.catchingUp = null;
+        if (this.behind) this.scheduleCatchUp();
       }
-      const held = this.held.sort((a, b) => a.seq - b.seq);
-      this.held = [];
-      for (const h of held) this.applyEvent(h.seq, h.e, h.d);
     })();
     return this.catchingUp;
   }
 
-  /** After a failed catch-up the held events would wait for the next live event; retry with backoff instead. */
+  private async fetchEvents() {
+    for (;;) {
+      const before = this.lastSeq;
+      const page = await this.chat.rest.request<{ data: { seq: number; type: string; [k: string]: unknown }[]; hasMore: boolean }>(
+        "GET",
+        path`/v1/conversations/${this.id}/events`,
+        { query: { after: this.lastSeq, limit: 200 } },
+      );
+      for (const ev of page.data) {
+        const { seq, type, ...d } = ev;
+        if (seq === this.lastSeq + 1) this.apply(seq, type, d);
+      }
+      const gap = this.drain();
+      if (this.lastSeq === before || (!page.hasMore && !gap)) return; // no progress: never spin
+    }
+  }
+
+  /** Held events would otherwise wait for the next live event. Offline, the sync after the next hello does it. */
   private scheduleCatchUp() {
-    if (this.catchUpTimer || this.removed) return;
+    if (this.catchUpTimer || this.removed || this.closed) return;
     this.catchUpTimer = setTimeout(() => {
       this.catchUpTimer = null;
-      if (!this.removed && !this.catchingUp) this.catchUp().catch(() => {});
+      if (!this.removed && this.chat.transport.isOpen) this.catchUp().catch(() => {});
     }, backoffDelay(this.gapFailures, 500, 15_000));
   }
 
   /** resync_required: drop the window, reload the latest page, continue from the server's lastSeq. */
-  async resync() {
-    const c = await this.chat.rest.request<ServerConversation>("GET", path`/v1/conversations/${this.id}`);
-    this.messages.clear();
-    this.lastSeq = c.lastSeq;
-    this.members = (c.members ?? []).map((m) => ({ ...m, ...this.members.find((x) => x.userId === m.userId) }));
-    await this.loadLatest();
-    this.held = this.held.filter((h) => h.seq > this.lastSeq);
-    this.gapFailures = 0;
+  async resync(): Promise<void> {
+    this.stale = true;
+    await this.catchingUp?.catch(() => {});
+    if (this.stale) await this.catchUp();
+  }
+
+  /** Replaces the window only once the new one is here; live events are held meanwhile. */
+  private async reload() {
+    this.stale = false;
+    try {
+      const c = await this.chat.rest.request<ServerConversation>("GET", path`/v1/conversations/${this.id}`);
+      const page = await this.page({ limit: 50 });
+      this.reloads++;
+      this.messages.clear();
+      this.messages.upsertMany(page.data.map((m) => toMessage(m)));
+      this.older = page.hasMore;
+      this.lastSeq = c.lastSeq;
+      this.members = (c.members ?? []).map((m) => ({ ...this.members.find((x) => x.userId === m.userId), ...m }));
+      this.name = c.name;
+      this.metadata = c.metadata ?? {};
+    } catch (err) {
+      this.stale = true;
+      this.gapFailures++;
+      throw err;
+    }
     // Events between the old and the new lastSeq were skipped: their messages were never counted.
     this.chat.scheduleBaseline();
+    this.emitter.emit("updated");
+  }
+
+  /** Internal: the client now belongs to another user; this object asks the server nothing more. */
+  close() {
+    this.closed = true;
+    if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = null;
   }
 
   onReceipt(r: { userId: string; lastReadSeq?: number; lastDeliveredSeq?: number }) {

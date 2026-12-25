@@ -22,6 +22,17 @@
 - Calls: after a network change (Wi-Fi to mobile data) the media connection is renewed as soon as the chat socket is back.
 - Calls: a microphone or camera that stops by itself, such as an unplugged headset, is replaced by the default one. If there is none, it shows as off, and turning it on tries again.
 - Calls: an old status that arrives late does not bring an ended call back.
+- Chat: a connection that is open but dead is noticed within 5 seconds when the app comes back or the network changes. A connection attempt that never finishes is given up after 15 seconds.
+- Chat: requests, token providers and uploads no longer wait for ever. An HTTP attempt ends after 30 seconds and is tried again where that is safe. A login page of a public Wi-Fi counts as an error, not as an empty answer.
+- Chat: missed messages are fetched again with growing pauses until they are complete, also after errors. Before, a failed fetch could leave a gap until the next live message.
+- Chat: when the history has to be reloaded, the messages on screen stay until the new ones are there. The conversation name, metadata and member roles are updated too.
+- Chat: scrolling back past 500 messages works. Before, the oldest messages were dropped as soon as they were loaded. The new `conversation.hasOlder` tells if there are more.
+- Chat: `markRead()` goes over HTTP when the socket drops before the answer, so the unread badge does not come back.
+- Chat: signing in as another user clears the data of the one before.
+- Chat: an error in one of your listeners is written to the console. It no longer stops the other listeners or the sync.
+- Chat: a full or broken local storage no longer stops sending and receiving.
+- Calls in React Native: the chat connection stays open in the background while a call runs.
+- Server SDK: requests time out after 30 seconds and are tried again where that is safe, without sending a message twice. A webhook with an invalid timestamp is rejected.
 - AI agents: a group whose only members are the agent and one person now works like a direct conversation. The agent answers every message, greets on calls and answers its calls without `calls.groups`. Before, it stayed silent on such calls until somebody said its name, which apps that make one group per topic hit on every call.
 - AI agents: when speech to text answers 429, the agent no longer asks again at once. For the next minute it sends one request per turn instead of also transcribing during pauses, so calls recover sooner on providers with low limits.
 - Tokens: when the server refuses a token, the SDK asks the `token` function for a new one and no longer accepts the refused one again. A function that keeps returning the same token now gives a clear `token_invalid` error.
