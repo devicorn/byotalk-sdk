@@ -98,7 +98,10 @@ class Chain<P extends { readonly name: string }> {
         running.add(p);
         if (started < order.length) timer = setTimeout(start, HEDGE_MS);
         Promise.resolve()
-          .then(() => open(p, either))
+          .then(() => {
+            either.throwIfAborted();
+            return open(p, either);
+          })
           .then(
             (answer) => {
               if (either.aborted) return;

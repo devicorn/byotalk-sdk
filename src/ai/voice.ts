@@ -373,6 +373,7 @@ export class VoiceSession {
   }
 
   private async transcribe(pcm: Int16Array, signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted();
     const wav = encodeWav(pcm, STT_RATE);
     for (let attempt = 0; ; attempt++) {
       const timeout = new AbortController();
@@ -604,8 +605,9 @@ export class VoiceSession {
       const text = speakable(sentence);
       if (!r.closed && /[\p{L}\p{N}]/u.test(text)) r.add(text);
     };
+    // `instead` is set when nobody asked anything: the greeting, a check-in or the goodbye.
     const fill = () => {
-      if (this.fillers.length && !r.segments.length && !r.closed && !r.signal.aborted) r.add(this.fillers[this.filled++ % this.fillers.length]!, true);
+      if (how.instead === undefined && this.fillers.length && !r.segments.length && !r.closed && !r.signal.aborted) r.add(this.fillers[this.filled++ % this.fillers.length]!, true);
     };
     const slow = how.say === undefined && r.user && !r.greeting ? setTimeout(fill, FILLER_MS) : undefined;
     try {

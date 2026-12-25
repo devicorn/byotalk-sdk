@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2
+
+### Fixed
+
+- AI agents: a call no longer ends the whole agent process with "ReadableStream is already closed". Node threw this error, which nobody could catch, when a speech to text upload started just as it was cancelled, for example because the caller went on talking.
+- AI agents: `filler` is no longer said before "Are you still there?" and the goodbye on a silent call. Nobody asked anything at that moment.
+
 ## 0.8.1
 
 The npm package `byotalk` 0.8.0 was built before the changes below were merged, so npm gets them with this version. The git tag `v0.8.0`, which the Kotlin, Swift and Dart packages are installed from, already contains them.

@@ -184,6 +184,15 @@ describe("a list of speech providers", () => {
     return samples;
   };
 
+  it("does not ask a provider when the caller cancels at once", async () => {
+    const ac = new AbortController();
+    const text = resolveSTTs([stt("a", async () => "x"), stt("b", async () => "y")], report).transcribe({ ...audio(), signal: ac.signal });
+    ac.abort();
+    await expect(text).rejects.toThrow();
+    await Promise.resolve();
+    expect(asked).toEqual([]);
+  });
+
   it("transcribes with the next one", async () => {
     const list = resolveSTTs([stt("a", async () => { throw http(429); }), stt("b", async () => "namaste")], report);
     expect(await list.transcribe(audio())).toBe("namaste");

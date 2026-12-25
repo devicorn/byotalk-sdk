@@ -440,6 +440,17 @@ describe("voice session with a slow answer", () => {
     c.session.stop();
   });
 
+  it("does not say the filler when it checks in on a silent caller", async () => {
+    const c = new Call({ filler: "One moment, please." });
+    c.answer = async function* (r) { await later(2000); await r.onTool?.(); yield "Are you still there?"; };
+    await c.begin();
+    await c.run(50_000);
+    expect(c.thinks).toHaveLength(3);
+    expect(heard(c).join()).toContain("Are you still there?");
+    expect(heard(c).join()).not.toContain("One moment");
+    c.session.stop();
+  });
+
   it("does not say the filler before a quick answer", async () => {
     const c = new Call({ filler: "One moment, please." });
     await c.begin();
