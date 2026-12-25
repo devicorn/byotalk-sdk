@@ -78,9 +78,9 @@ const MAX_FAILURES = 3;
 const FOLLOW_UP_MS = 10_000;
 const HISTORY_LIMIT = 100;
 /** A reply waits this long for somebody whose words are not known yet, then asks speech to text whether there are any. */
-const HOLD_PROBE_MS = 1_500;
+const HOLD_PROBE_MS = 700;
 /** Nothing recognised after this time: it is noise, and the agent speaks. */
-const HOLD_MAX_MS = 4_000;
+const HOLD_MAX_MS = 2_500;
 /** Whoever starts to talk this soon after the greeting began has not heard it yet. */
 const CROSSING_MS = 700;
 const FILLER_MS = 700;
@@ -92,7 +92,13 @@ const LEAD_IN = Math.round(0.04 * CALL_RATE);
 const SPEAK_ATTEMPTS = 3;
 const FALLBACK = "Sorry, I had a problem. Could you say that again, please?";
 /** How much speech it takes to interrupt the agent. */
-const BARGE_IN_MS = { off: Infinity, low: 500, normal: 250, high: 150 } as const;
+const BARGE_IN_MS = { off: Infinity, low: 500, normal: 400, high: 200 } as const;
+const MAX_BARGE_IN_MS = 1_000;
+
+/** The voice detector goes on for 240 ms after a sound, so a click or a knock reaches about this much. */
+const MIN_HOLD_MS = 300;
+/** Pause after a complete sentence, unless the settings name a pause. */
+const FINISHED_PAUSE_MS = 450;
 
 /** The greeting, the fillers and the fallback are the same in every call: they are made once, and then play at once. */
 export class SoundCache {
@@ -131,6 +137,8 @@ interface Listener {
   before: Reply | null;
   /** A sound that does not end comes from here. The agent does not wait for it. */
   ignored: boolean;
+  /** How often noise stopped the agent since this person last said something. */
+  falseAlarms: number;
 }
 
 /** One reply: its sentences, their sound, and how far it was played. */
@@ -237,6 +245,23 @@ class Reply {
   }
 }
 
+/** `say` speaks a fixed text. `instead` replaces the fallback text if the model fails. */
+interface Answer {
+  say?: string;
+  instead?: string;
+  endCall?: boolean;
+  failed?: boolean;
+  greeting?: boolean;
+  user?: AgentUser;
+  timing?: Reply["timing"];
+}
+
+/** A fixed text, cut the way it is spoken. */
+function sentences(text: string): string[] {
+  const chunker = new SentenceChunker();
+  return [...chunker.push(text.trim()), ...chunker.flush()].map((s) => speakable(s)).filter(Boolean);
+}
+
 export class VoiceSession {
   readonly transcript: TranscriptEntry[] = [];
   private readonly history: AgentMessage[];
@@ -261,6 +286,8 @@ export class VoiceSession {
   private lastReplyAt = -Infinity;
   private fallbackSound: { text: string; frames: Int16Array[] } | null = null;
   private lastUser: AgentUser | null = null;
+  /** The greeting, made while the call connects. It is played by `start`. */
+  private opening: { reply: Reply; note: AgentMessage } | null = null;
   private started = false;
   private stopped = false;
   private n = 0;
@@ -275,13 +302,21 @@ export class VoiceSession {
     this.fillers = [o.filler ?? []].flat().map((f) => speakable(f)).filter(Boolean);
   }
 
-  /** Starts listening. */
-  async open(): Promise<void> {
+  /** Starts listening. With `caller`, the greeting is prepared at once, so that it is ready when the call has connected. */
+  async open(caller?: AgentUser): Promise<void> {
     this.settings = await this.o.settings();
     if (this.stopped) return;
     this.quietSince = performance.now();
     this.timer = setInterval(() => this.tick(), FRAME_MS);
+    if (caller && !this.started && !this.o.group && !this.reply && !this.transcript.length) this.opening = this.greet(caller);
     void this.prepare();
+  }
+
+  /** Makes the sounds that are the same in every call, for a session that is not used for a call. */
+  async warm(): Promise<void> {
+    this.settings = await this.o.settings();
+    if (this.settings.callsEnabled === false || this.stopped) return;
+    await this.prepare();
   }
 
   /** Greets the caller. In a group call the agent waits until it is spoken to. */
@@ -290,10 +325,16 @@ export class VoiceSession {
     this.started = true;
     this.lastUser ??= user;
     if (this.o.group || this.reply || this.transcript.length) return;
+    const { reply } = this.opening ?? this.greet(user);
+    this.opening = null;
+    this.play(reply);
+  }
+
+  private greet(user: AgentUser): { reply: Reply; note: AgentMessage } {
     const before = this.o.history.length ? " The messages above are from your earlier chat with this person." : "";
-    this.note(`[The call has connected.${before} Greet the caller.]`);
+    const note = this.note(`[The call has connected.${before} Greet the caller.]`);
     const greeting = this.settings.greeting?.trim();
-    this.respond({ ...(greeting ? { say: greeting } : { instead: "Hello! How can I help you?" }), greeting: true });
+    return { note, reply: this.create({ ...(greeting ? { say: greeting } : { instead: "Hello! How can I help you?", user }), greeting: true }) };
   }
 
   hear(stream: string, user: AgentUser, frame: Int16Array, timestamp: number): void {
@@ -318,6 +359,7 @@ export class VoiceSession {
     this.controller.abort();
     for (const { ear } of this.ears.values()) ear.close();
     this.ears.clear();
+    this.dropOpening();
     const r = this.reply;
     this.reply = null;
     if (r) {
@@ -335,6 +377,7 @@ export class VoiceSession {
       detector: (this.o.detector ?? energyDetector)(),
       transcribe: (pcm, signal) => this.transcribe(pcm, signal),
       pauseMs: () => this.settings.pauseMs ?? 600,
+      finishedPauseMs: () => this.settings.pauseMs ?? FINISHED_PAUSE_MS,
       early: () => performance.now() >= this.sttLimitedUntil,
       onStart: () => {
         e.during = this.reply;
@@ -344,8 +387,8 @@ export class VoiceSession {
       },
       onVoice: (ms) => {
         const r = this.reply;
-        // Before the first sound nothing is lost by waiting; afterwards it takes more than a short noise.
-        if (r && !e.holding && !e.ignored && e.before !== r && (!r.audible || ms >= BARGE_IN_MS[this.settings.interruptions ?? "normal"])) {
+        // A click or a knock stops nothing. Before the first sound little is lost by waiting; afterwards it takes more.
+        if (r && !e.holding && !e.ignored && e.before !== r && ms >= (r.audible ? this.bargeInMs(e) : MIN_HOLD_MS)) {
           e.during ??= r;
           e.holding = true;
           e.heldAt = performance.now();
@@ -367,9 +410,15 @@ export class VoiceSession {
           });
       },
     });
-    const e: Listener = { ear, user, holding: false, heldAt: 0, during: null, before: null, ignored: false };
+    const e: Listener = { ear, user, holding: false, heldAt: 0, during: null, before: null, ignored: false, falseAlarms: 0 };
     this.ears.set(stream, e);
     return e;
+  }
+
+  /** Where noise stopped the agent before, it takes more to stop it, until this person says something. */
+  private bargeInMs(e: Listener): number {
+    const ms = BARGE_IN_MS[this.settings.interruptions ?? "normal"];
+    return Math.max(ms, Math.min(MAX_BARGE_IN_MS, ms * 2 ** e.falseAlarms));
   }
 
   private async transcribe(pcm: Int16Array, signal: AbortSignal): Promise<string> {
@@ -400,9 +449,12 @@ export class VoiceSession {
   /** Somebody finished talking. Runs one at a time. */
   private async take(e: Listener, text: string | null, turn: Pick<Listener, "during" | "before" | "ignored"> & { timing: Reply["timing"] }): Promise<void> {
     const { during, before } = turn;
+    const held = e.holding || turn.ignored;
     e.holding = false;
     if (this.stopped) return;
     const said = text?.trim() ?? "";
+    if (said) e.falseAlarms = 0;
+    else if (text !== null && held && during?.audible) e.falseAlarms++;
     if (text !== null && !said) return this.release();
     // "Mhm" while listening is not a turn, unless it answers the question just asked.
     if (during && !during.asking && isBackchannel(said)) return this.release();
@@ -493,7 +545,7 @@ export class VoiceSession {
         e.holding = false;
         e.ignored = true;
         this.release();
-      } else if (now - e.heldAt >= HOLD_PROBE_MS) {
+      } else if (now - e.heldAt >= HOLD_PROBE_MS && now >= this.sttLimitedUntil) {
         e.ear.probe();
       }
     }
@@ -558,16 +610,21 @@ export class VoiceSession {
 
   // ---------------------------------------------------------------- answering
 
-  /** `say` speaks a fixed text. `instead` replaces the fallback text if the model fails. */
-  private respond(how: { say?: string; instead?: string; endCall?: boolean; failed?: boolean; greeting?: boolean; user?: AgentUser; timing?: Reply["timing"] }): void {
-    const user = how.user ?? (how.say === undefined ? this.lastUser : null);
-    // One person's answer covers everything they said.
-    if (user) this.queued.delete(user.id);
-    const r = new Reply(user);
-    r.endCall = how.endCall ?? false;
-    r.failed = how.failed ?? false;
-    r.greeting = how.greeting ?? false;
-    r.timing = how.timing ?? null;
+  private respond(how: Answer): void {
+    this.dropOpening();
+    this.play(this.create(how));
+  }
+
+  /** Somebody spoke before the greeting: it is not needed any more. */
+  private dropOpening(): void {
+    if (!this.opening) return;
+    const { reply, note } = this.opening;
+    this.opening = null;
+    reply.controller.abort();
+    this.history.splice(this.history.indexOf(note), 1);
+  }
+
+  private play(r: Reply): void {
     this.reply = r;
     // Somebody may already be talking again.
     for (const e of this.ears.values()) {
@@ -577,11 +634,24 @@ export class VoiceSession {
           e.before = r;
           continue;
         }
+        // So far it may be a noise: `onVoice` decides when there is more of it.
+        if (e.ear.voiced < MIN_HOLD_MS) continue;
         e.holding = true;
         e.heldAt = performance.now();
         r.held = true;
       }
     }
+  }
+
+  private create(how: Answer): Reply {
+    const user = how.user ?? (how.say === undefined ? this.lastUser : null);
+    // One person's answer covers everything they said.
+    if (user) this.queued.delete(user.id);
+    const r = new Reply(user);
+    r.endCall = how.endCall ?? false;
+    r.failed = how.failed ?? false;
+    r.greeting = how.greeting ?? false;
+    r.timing = how.timing ?? null;
     void this.write(r, how);
     void this.voice(r).catch((err: unknown) => {
       if (r.signal.aborted) return;
@@ -592,6 +662,7 @@ export class VoiceSession {
       if (!usable.length && this.fallbackSound) r.segments.push({ ...this.fallbackSound, done: true });
       r.closed = true;
     });
+    return r;
   }
 
   private fail(r: Reply, e: AgentError): void {
@@ -730,18 +801,24 @@ export class VoiceSession {
   }
 
   private isFixed(text: string): boolean {
-    const fixed = [this.settings.greeting?.trim() ?? "", this.settings.fallback?.trim() || FALLBACK].map(speakable);
-    return this.fillers.includes(text) || fixed.includes(text);
+    const fallback = this.settings.fallback?.trim() || FALLBACK;
+    return this.fillers.includes(text) || text === speakable(fallback) || [this.settings.greeting ?? "", fallback].some((t) => sentences(t).includes(text));
   }
 
   private async prepare(): Promise<void> {
+    const greeting = this.o.group ? [] : sentences(this.settings.greeting ?? "");
+    // The greeting comes first: it is needed first. A greeting that is already being made is not made twice.
+    if (this.opening && greeting.length) await this.opening.reply.until(() => false).catch(() => {});
+    await this.make(greeting);
     await this.prepareFallback();
-    for (const text of this.fillers) {
-      try {
-        for await (const _ of this.speak(text, this.controller.signal));
-      } catch {
-        return; // It is made when it is needed.
-      }
+    await this.make(this.fillers);
+  }
+
+  private async make(texts: string[]): Promise<void> {
+    try {
+      for (const text of texts) for await (const _ of this.speak(text, this.controller.signal));
+    } catch {
+      // It is made when it is needed.
     }
   }
 
@@ -761,8 +838,10 @@ export class VoiceSession {
 
   // ---------------------------------------------------------------- remembering
 
-  private note(content: string): void {
-    this.history.push({ id: `note-${++this.n}`, role: "user", content });
+  private note(content: string): AgentMessage {
+    const note: AgentMessage = { id: `note-${++this.n}`, role: "user", content };
+    this.history.push(note);
+    return note;
   }
 
   private said(text: string, interrupted: boolean, user?: AgentUser): AgentMessage {

@@ -151,8 +151,10 @@ export class Mind {
         })
         .finally(() => (this.loading = null));
       // With older settings at hand, a slow or failing API must not stop the conversation.
-      if (this.portal) await within(this.loading, { ms: fresh ? 5_000 : 1_000 }).catch(() => {});
-      else await this.loading;
+      // A caller does not wait for them at all: the next answer uses the new ones.
+      if (!this.portal) await this.loading;
+      else if (fresh) await within(this.loading, { ms: 5_000 }).catch(() => {});
+      else this.loading.catch(() => {});
     }
     const s = mergeSettings(this.o.settings, this.portal ?? {});
     if (s.voice && this.o.voices.size && !this.o.voices.has(s.voice)) {
