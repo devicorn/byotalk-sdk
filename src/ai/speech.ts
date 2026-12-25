@@ -54,6 +54,7 @@ export function transcription(model: object, options: TranscriptionOptions = {})
     kind: "byotalk-stt",
     name: nameOf(m),
     async transcribe(req) {
+      req.signal.throwIfAborted();
       const providerOptions = typeof options.providerOptions === "function" ? options.providerOptions(req.language) : options.providerOptions;
       const r = await m.doGenerate({ audio: req.wav, mediaType: "audio/wav", providerOptions: providerOptions ?? {}, abortSignal: req.signal });
       return r.text.trim();
@@ -72,7 +73,13 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
       form.set("response_format", "json");
       if (req.language) form.set("language", isoLanguage(req.language));
       for (const [k, v] of Object.entries(e.body ?? {})) form.set(k, typeof v === "string" ? v : JSON.stringify(v));
-      const res = await fetch(endpointUrl(e, "/audio/transcriptions"), { method: "POST", headers: endpointHeaders(e), body: form, signal: req.signal });
+      // Node reads a form with a file in the background. When the request is cancelled meanwhile, that read throws where
+      // nobody can catch it, and the process ends. So the form is turned into bytes first.
+      const packed = new Response(form);
+      const body = await packed.arrayBuffer();
+      req.signal.throwIfAborted();
+      const headers = { ...endpointHeaders(e), "content-type": packed.headers.get("content-type")! };
+      const res = await fetch(endpointUrl(e, "/audio/transcriptions"), { method: "POST", headers, body, signal: req.signal });
       if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey), { cause: { status: res.status } });
       const r: unknown = await res.json();
       if (!isRecord(r) || typeof r.text !== "string") throw new AgentError("stt_failed", "The speech recognition endpoint returned no text");

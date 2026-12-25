@@ -138,6 +138,23 @@ it("encodes and decodes Opus", async () => {
 });
 
 describe("providers", () => {
+  // Node ends the process when a form upload starts with a cancelled signal. Vitest fails on that error too.
+  it("cancels speech to text without an error that nobody can catch", async () => {
+    const stt = resolveSTT({ baseUrl: "http://127.0.0.1:9", model: "whisper" });
+    const wav = encodeWav(new Int16Array(16_000), 16_000);
+    const ask = (signal: AbortSignal) => stt.transcribe({ wav, pcm: new Int16Array(0), sampleRate: 16_000, signal });
+    const wait = () => new Promise((r) => setImmediate(r));
+    await expect(ask(AbortSignal.abort())).rejects.toThrow();
+    for (let steps = 0; steps < 12; steps++) {
+      const ac = new AbortController();
+      const text = expect(ask(ac.signal)).rejects.toThrow();
+      for (let i = 0; i < steps; i++) await Promise.resolve();
+      ac.abort();
+      await text;
+    }
+    for (let i = 0; i < 20; i++) await wait();
+  });
+
   const wav = encodeWav(toInt16(tone(440, 24_000, 0.1)), 24_000);
   it("accepts every kind of audio from a function", async () => {
     const stream = () => new Response(wav.slice()).body!;
