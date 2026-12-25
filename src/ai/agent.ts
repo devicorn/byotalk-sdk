@@ -12,9 +12,10 @@ import { CallLink } from "./call.js";
 import { ChatEngine, type ChatOptions, isGroup, PAUSED, retry, transient, wait } from "./chat.js";
 import { resolveLLMs, resolveSTTs, resolveTTSs } from "./fallback.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
+import { loadOpus } from "./opus.js";
 import type { VoiceDetector } from "./turns.js";
 import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
-import { SoundCache, type TranscriptEntry, type TurnTiming } from "./voice.js";
+import { SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession } from "./voice.js";
 
 export interface CallOptions {
   /**
@@ -126,6 +127,7 @@ export class ByotalkAgent {
   private starting: Promise<void> | null = null;
   private wasOpen = false;
   private readonly sounds = new SoundCache();
+  private warming: VoiceSession | null = null;
   private registeredAt = 0;
   private registering: Promise<unknown> | null = null;
   private stopping = false;
@@ -199,6 +201,7 @@ export class ByotalkAgent {
   async stop(o: { graceMs?: number } = {}): Promise<void> {
     const graceMs = o.graceMs ?? 10_000;
     this.stopping = true;
+    this.warming?.stop();
     // Calls not answered yet go to another process.
     for (const c of this.ringing.values()) c.abort();
     this.abortConnect?.(this.stopped());
@@ -271,12 +274,36 @@ export class ByotalkAgent {
       transport.start();
     }).finally(() => (this.abortConnect = null));
     if (this.stopping) throw this.stopped();
+    this.warmUp();
     this.heartbeat = setInterval(() => {
       if (!transport.isOpen) return;
       void this.register().catch((e: unknown) => this.report(new AgentError("internal", "The agent could not report that it is online", { cause: e })));
       // Picks up what another process left behind when it died.
       void this.catchUp();
     }, HEARTBEAT_MS);
+  }
+
+  /** Loads the audio codec and makes the greeting now, so that the first call does not wait for them. */
+  private warmUp(): void {
+    const { stt, tts, mind } = this;
+    if (!stt || !tts || this.warming) return;
+    void loadOpus().catch(() => {}); // The first call reports it.
+    const { userId, calls = {} } = this.o;
+    this.warming = new VoiceSession({
+      line: { send: () => {}, clear: async () => 0, hangUp: () => {} },
+      stt,
+      tts,
+      think: async function* () {},
+      settings: () => mind.settings(),
+      agentId: userId,
+      name: this.name,
+      group: false,
+      history: [],
+      filler: calls.filler,
+      sounds: this.sounds,
+      onError: () => {},
+    });
+    void this.warming.warm().catch(() => {});
   }
 
   private stopped() {

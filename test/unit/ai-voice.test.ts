@@ -561,8 +561,80 @@ describe("voice session with a voice that returns silence", () => {
     const next = new Call({ sounds });
     await next.begin();
     await next.run(500);
-    expect(next.spoken).toContain("Hello there.");
+    expect(next.playedFrames).toBeGreaterThan(0);
     next.session.stop();
+  });
+
+  it("makes the greeting while the call connects, and plays it at once", async () => {
+    const c = new Call();
+    await c.session.open(ana);
+    await c.run(400);
+    expect(c.spoken).toContain("Hello there.");
+    expect(c.playedFrames).toBe(0);
+    c.session.start(ana);
+    await c.run(40);
+    expect(c.playedFrames).toBeGreaterThan(0);
+    await c.run(1500);
+    expect(c.lines).toEqual(["assistant: Hello there."]);
+    expect(c.spoken.filter((t) => t === "Hello there.")).toHaveLength(1);
+    c.session.stop();
+  });
+
+  it("makes the fixed sentences before the first call", async () => {
+    const sounds = new SoundCache();
+    const warm = new Call({ sounds });
+    await warm.session.warm();
+    expect(warm.spoken).toContain("Hello there.");
+    expect(warm.lines).toEqual([]);
+    const c = new Call({ sounds });
+    await c.begin();
+    await c.run(500);
+    expect(c.playedFrames).toBeGreaterThan(0);
+    expect(c.spoken).toEqual([]);
+    c.session.stop();
+  });
+
+  it("answers a finished sentence sooner than one that may go on", async () => {
+    const after = async (text: string) => {
+      const c = new Call();
+      await c.begin();
+      await c.run(1500);
+      await c.say(text);
+      let ms = 0;
+      while (!c.thinks.length && ms < 3000) {
+        await c.run(20);
+        ms += 20;
+      }
+      c.session.stop();
+      return ms;
+    };
+    const finished = await after("Book a table.");
+    expect(finished).toBeLessThan(await after("book a table"));
+    // More digits may follow.
+    expect(finished).toBeLessThan(await after("My number is 98 76."));
+  });
+
+  it("is stopped less easily where noise stopped it before", async () => {
+    const pauses = async (noises: number) => {
+      const c = new Call();
+      c.answer = async function* () { yield "This is a rather long sentence that takes some seconds to say, and then it goes on for quite a while longer."; };
+      await c.begin();
+      await c.run(1500);
+      await c.say("Tell me.");
+      await c.run(1500);
+      c.heardNow = "";
+      let held = 0;
+      for (let i = 0; i < noises; i++) {
+        const before = c.playedFrames;
+        await c.run(500, true);
+        await c.run(500);
+        if (c.playedFrames - before < 45) held++;
+      }
+      c.session.stop();
+      return held;
+    };
+    expect(await pauses(1)).toBe(1);
+    expect(await pauses(4)).toBe(1);
   });
 
   it("leaves out the silence before the first word", async () => {

@@ -34,8 +34,8 @@ export interface CallLinkOptions {
 
 const REJOIN_MS = 30_000;
 /** Between the first sign of the caller and the greeting: their speaker needs a moment. */
-const SETTLE_MS = 300;
-const NO_MICROPHONE_MS = 2_500;
+const SETTLE_MS = 200;
+const NO_MICROPHONE_MS = 1_500;
 const NOBODY_MS = 45_000;
 /** After the last person left: somebody whose app restarts may come back. */
 const ALONE_MS = 5_000;
@@ -99,9 +99,9 @@ export class CallLink {
       if (this.over) return;
       this.encoder = opus.encoder();
       this.newDecoder = opus.decoder;
-      await this.connect();
+      // The greeting is made while the call connects.
+      await Promise.all([this.connect(), this.session.open(this.o.caller)]);
       if (this.over) return;
-      await this.session.open();
       this.opened = true;
       if (this.greet) this.session.start(this.o.caller);
       this.after(NOBODY_MS, () => void this.leaveIfAlone());

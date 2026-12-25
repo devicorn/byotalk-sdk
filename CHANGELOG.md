@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+
+- AI agents: the greeting plays as soon as the caller can hear it. It is made when the agent starts, and again while a call connects if the settings changed. Each start of an agent with `stt` and `tts` therefore makes a few short text to speech requests: the greeting, the fallback sentence and the fillers.
+- AI agents: a sentence that is clearly finished is answered after a pause of 450 ms instead of 600 ms. **Pause before answering** (`pauseMs`) still sets one pause for both. Sentences that end in a number wait for the full pause, because more digits may follow.
+- AI agents: speech to text starts earlier in the pause, and dashboard settings that are being refreshed no longer delay a call.
+
+### Fixed
+
+- AI agents: clicks, knocks and other short sounds no longer delay an answer or stop the agent while it talks. The agent now stops after 400 ms of sound instead of 250 ms (`interruptions: "high"`: 200 ms instead of 150 ms).
+- AI agents: where noise stopped the agent before, it takes more sound to stop it again, until the caller says something.
+- AI agents: a sound without words holds an answer back for 2.5 s at most, instead of 4 s.
+
 ## 0.8.2
 
 ### Fixed

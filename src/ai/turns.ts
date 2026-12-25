@@ -1,6 +1,6 @@
 // Decides when a person starts and stops talking (docs/20-AI.md §4.4). One Ear per speaker.
 import { CALL_RATE, dbfs, FRAME_MS, Resampler, rms, STT_RATE, toFloat, toInt16 } from "./audio.js";
-import { looksUnfinished } from "./text.js";
+import { looksFinished, looksUnfinished } from "./text.js";
 
 /** Says whether a 20 ms frame (48 kHz mono) contains speech. Called for every frame, in order. */
 export type VoiceDetector = (frame: Int16Array) => boolean;
@@ -98,7 +98,10 @@ export function energyDetector(): VoiceDetector {
 
 export const UNFINISHED_PAUSE_MS = 1400;
 const PRE_ROLL_FRAMES = 20;
-const EARLY_MS = 300;
+/** Transcribing starts this early in a pause. */
+const EARLY_MS = 200;
+/** A pause this long is one, for a speaker who hardly ever stops, and ends the turn after a click. */
+const BREATH_MS = 300;
 const MAX_EARLY = 4;
 const STALL_MS = 150;
 const MAX_GAP_MS = 1000;
@@ -122,6 +125,8 @@ export interface EarOptions {
   transcribe: (pcm: Int16Array, signal: AbortSignal) => Promise<string>;
   /** Pause that ends a turn. Read whenever it is needed, so settings can change during a call. */
   pauseMs: () => number;
+  /** A shorter pause is enough after a sentence that is complete. Default: `pauseMs`. */
+  finishedPauseMs?: () => number;
   /** False: transcribe only when the turn is over, one request per turn. Default true. */
   early?: () => boolean;
   onStart: () => void;
@@ -157,6 +162,8 @@ export class Ear {
   private probing = false;
   private probeAfter = PROBE_MS;
   private nextProbe = 0;
+  /** A provider that just failed is not asked again at once. */
+  private noProbeBefore = 0;
   private attempt: Attempt | null = null;
   /** Finished 30 second parts of a very long turn. */
   private parts: Promise<string | null>[] = [];
@@ -170,6 +177,11 @@ export class Ear {
 
   get talking(): boolean {
     return this.audio !== null;
+  }
+
+  /** The amount of speech in the turn that is going on. */
+  get voiced(): number {
+    return this.audio ? this.voicedMs : 0;
   }
 
   /** Words were recognised in the turn that is going on. */
@@ -212,6 +224,7 @@ export class Ear {
       this.words = false;
       this.probing = false;
       this.nextProbe = this.probeAfter;
+      this.noProbeBefore = 0;
       this.o.onStart();
       this.o.onVoice(this.voicedMs);
       return;
@@ -237,7 +250,7 @@ export class Ear {
 
   /** Looks whether the sound so far contains words, without waiting for a pause. No words: the turn is over. */
   probe(): void {
-    if (!this.audio || this.words || this.probing || this.attempt || this.voicedMs < MIN_VOICED_MS) return;
+    if (!this.audio || this.words || this.probing || this.attempt || this.voicedMs < MIN_VOICED_MS || this.turnMs < this.noProbeBefore) return;
     const turn = this.turn;
     const upTo = this.audio.length;
     this.probing = true;
@@ -245,7 +258,10 @@ export class Ear {
     void this.o.transcribe(join(this.audio), this.partSignal.signal).catch(() => null).then((text) => {
       if (this.closed || turn !== this.turn || !this.audio) return;
       this.probing = false;
-      if (text === null) return;
+      if (text === null) {
+        this.noProbeBefore = this.turnMs + this.probeAfter;
+        return;
+      }
       if (text.trim()) return this.understood();
       // A pause has begun, or an earlier part had words: the usual way decides.
       if (this.attempt || this.words || this.parts.length) return;
@@ -285,7 +301,7 @@ export class Ear {
   private silence(ms: number): void {
     if (!this.audio) return;
     this.silentMs += ms;
-    if (this.silentMs >= EARLY_MS) this.unbrokenMs = 0;
+    if (this.silentMs >= BREATH_MS) this.unbrokenMs = 0;
     this.check();
   }
 
@@ -297,7 +313,7 @@ export class Ear {
       return;
     }
     if (this.voicedMs < MIN_VOICED_MS && !this.parts.length) {
-      if (this.silentMs >= Math.min(pause, EARLY_MS)) this.end("");
+      if (this.silentMs >= Math.min(pause, BREATH_MS)) this.end("");
       return;
     }
     if (!this.attempt) {
@@ -306,8 +322,18 @@ export class Ear {
       return;
     }
     const { text } = this.attempt;
-    if (text === undefined || this.silentMs < pause) return;
-    if (text && looksUnfinished(text) && this.silentMs < Math.max(pause, UNFINISHED_PAUSE_MS)) return;
+    if (text === undefined) return;
+    // No words: whoever waits for this sound can go on.
+    const enough = text === ""
+      ? Math.min(pause, BREATH_MS)
+      : text === null
+        ? pause
+        : looksUnfinished(text)
+          ? Math.max(pause, UNFINISHED_PAUSE_MS)
+          : looksFinished(text)
+            ? Math.min(pause, this.o.finishedPauseMs?.() ?? pause)
+            : pause;
+    if (this.silentMs < enough) return;
     this.end(text);
   }
 

@@ -162,6 +162,11 @@ export function looksUnfinished(text: string): boolean {
   return last !== undefined && OPEN_ENDED.has(last);
 }
 
+/** The words so far end like a complete sentence, so a shorter pause is enough. People pause while they read out a number. */
+export function looksFinished(text: string): boolean {
+  return !/\p{N}[.।]?$/u.test(text.trim()) && /[.!?।॥؟。！？]["'”’)\]]*$/.test(text.trim()) && !looksUnfinished(text);
+}
+
 /** Splits a long reply at paragraph, sentence or word boundaries. */
 export function splitText(text: string, max: number): string[] {
   const out: string[] = [];
