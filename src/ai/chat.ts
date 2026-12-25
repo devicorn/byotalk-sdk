@@ -161,6 +161,8 @@ export class ChatEngine {
   private readonly settled = new Map<string, number>();
   /** Per conversation: messages whose answer the API refuses. */
   private readonly gaveUp = new Map<string, number>();
+  /** Long answers whose first part was sent. That part marks the request as answered, so the rest is kept here. */
+  private readonly unsent = new Map<string, { parts: string[]; from: number; last: ServerMessage }>();
   private catchingUp: Promise<void> | null = null;
   private agents: { ids: Promise<Set<string>>; at: number } | null = null;
   private stopped = false;
@@ -338,6 +340,7 @@ export class ChatEngine {
       if (!controller.signal.aborted) this.o.onError(e instanceof AgentError ? e : new AgentError("internal", "A chat message could not be answered", { cause: e }));
       // Usually the API was briefly unreachable. After that, the next catch-up tries again.
       if (!controller.signal.aborted && room.failures++ < 2) room.again = true;
+      else this.unsent.delete(cid);
     }
     room.running = false;
     room.controller = null;
@@ -347,6 +350,7 @@ export class ChatEngine {
 
   /** Answers one person. True: look again, there may be more to answer. */
   private async answer(cid: string, job: Job): Promise<boolean> {
+    await this.sendRest(cid, job.signal);
     // Most messages in groups are not for the agent: find that out before taking the lease.
     if (!(await this.look(cid, job))) return false;
     const lease = await this.lease(cid, job.signal);
@@ -522,20 +526,35 @@ export class ChatEngine {
 
   /** False: the API refuses this answer, and would refuse it again. */
   private async send(cid: string, text: string, last: ServerMessage, signal: AbortSignal): Promise<boolean> {
-    const { server, agentId } = this.o;
     const parts = splitText(text, PART_CHARS);
     if (parts.length > MAX_PARTS) {
       parts.length = MAX_PARTS;
       parts[MAX_PARTS - 1] += " …";
       this.o.onError(new AgentError("internal", `An answer was longer than ${MAX_PARTS * PART_CHARS} characters and was cut. Ask the model for shorter answers`));
     }
-    for (const [i, part] of parts.entries()) {
+    return this.sendParts(cid, { parts, from: 0, last }, signal);
+  }
+
+  /** Sends what an earlier attempt could not, unless a person took over in the meantime. */
+  private async sendRest(cid: string, signal: AbortSignal): Promise<void> {
+    const rest = this.unsent.get(cid);
+    if (!rest) return;
+    if (await this.state(cid, { fresh: true })) await this.sendParts(cid, rest, signal);
+    this.unsent.delete(cid);
+  }
+
+  private async sendParts(cid: string, { parts, from, last }: { parts: string[]; from: number; last: ServerMessage }, signal: AbortSignal): Promise<boolean> {
+    const { server, agentId } = this.o;
+    for (let i = from; i < parts.length; i++) {
       const clientMsgId = messageId(agentId, cid, last.id, i);
-      const body = { senderId: agentId, text: part, clientMsgId, metadata: { ai: true, aiAnswered: last.seq } };
+      const body = { senderId: agentId, text: parts[i]!, clientMsgId, metadata: { ai: true, aiAnswered: last.seq } };
       try {
         await retry(() => server.request("POST", path`/v1/conversations/${cid}/messages`, body, { idempotencyKey: clientMsgId }), SEND_RETRY_MS, signal);
       } catch (e) {
-        if (transient(e)) throw e;
+        if (transient(e)) {
+          if (i > 0) this.unsent.set(cid, { parts, from: i, last });
+          throw e;
+        }
         remember(this.gaveUp, cid, last.seq);
         this.o.onError(new AgentError("internal", "ByoTalk refused an answer of the agent", { cause: e }));
         return false;

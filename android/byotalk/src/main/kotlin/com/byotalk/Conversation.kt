@@ -76,6 +76,11 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
     private var held = mutableListOf<Held>()
     private var catchingUp: Deferred<Unit>? = null
     private var gapFailures = 0
+    private var catchUpTimer: Job? = null
+    private var closed = false
+    /** Events are known to be missing: the next sync catches up even when nothing newer has happened. */
+    internal var behind = false
+        private set
 
     private fun emit(e: ConversationEvent) {
         _events.tryEmit(e)
@@ -253,7 +258,7 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
         if (seq <= lastSeq) return
         if (catchingUp != null || seq > lastSeq + 1) {
             held.add(Held(seq, e, d))
-            if (catchingUp == null) startCatchUp()
+            if (catchingUp == null && catchUpTimer == null) startCatchUp()
             return
         }
         apply(seq, e, d)
@@ -311,6 +316,25 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
 
     private fun startCatchUp(): Deferred<Unit> = catchingUp ?: chat.scope.async {
         try {
+            fetchMissedEvents()
+            behind = drain()
+        } catch (e: Exception) {
+            behind = true
+            if (e is ChatException && !e.temporary) {
+                // Refused (removed, or deleted): asking again cannot help.
+                held = mutableListOf()
+                gapFailures = 0
+                behind = false
+            }
+            throw e
+        } finally {
+            catchingUp = null
+            if (behind) scheduleCatchUp()
+        }
+    }.also { catchingUp = it }
+
+    private suspend fun fetchMissedEvents() {
+        try {
             while (true) {
                 val before = lastSeq
                 val page = chat.rest.request("GET", path("events"), mapOf("after" to lastSeq, "limit" to 200)).o()
@@ -321,24 +345,58 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
                 }
                 if (!page.bool("hasMore") || lastSeq == before) break // no progress: never spin
             }
-            gapFailures = 0
         } catch (e: ChatException) {
-            if (e.code == "resync_required" || ++gapFailures >= 3) resync() else throw e
-        } finally {
-            catchingUp = null
+            if (e.code == "resync_required") return resync()
+            if (!e.temporary) throw e
+            if (++gapFailures >= 3) resync() else throw e
         }
-        val h = held.sortedBy { it.seq }
+    }
+
+    /** Applies held live events that now fit; true when a gap is still open. */
+    private fun drain(): Boolean {
+        val waiting = held.sortedBy { it.seq }
         held = mutableListOf()
-        for (x in h) applyEvent(x.seq, x.e, x.d)
-    }.also { catchingUp = it }
+        for (x in waiting) {
+            if (x.seq == lastSeq + 1) apply(x.seq, x.e, x.d)
+            else if (x.seq > lastSeq + 1) held.add(x)
+        }
+        if (held.isEmpty()) {
+            gapFailures = 0
+            return false
+        }
+        gapFailures++
+        return true
+    }
+
+    private fun scheduleCatchUp() {
+        if (catchUpTimer != null || closed) return
+        catchUpTimer = chat.scope.launch {
+            delay(backoffDelay(gapFailures, 500, 15_000))
+            catchUpTimer = null
+            // Offline: the sync after the next hello sees `behind`.
+            if (chat.transport.isOpen && !closed) startCatchUp()
+        }
+    }
+
+    /** No longer in use (removed, or another user signed in): stop asking for events. */
+    internal fun close() {
+        closed = true
+        behind = false
+        catchUpTimer?.cancel()
+        catchUpTimer = null
+        held = mutableListOf()
+    }
 
     /** resync_required: drop the window, reload the latest page, continue from the server's lastSeq. */
     internal suspend fun resync() {
         val c = chat.rest.call<ServerConversation>("GET", path())
+        // Both answers first: a failed second request must not leave an empty window.
+        val page = chat.rest.request("GET", path("messages"), mapOf("limit" to 50)).o()
         messages.clear()
         lastSeq = c.lastSeq
         members = c.members.orEmpty().map { m -> members.find { it.userId == m.userId }?.copy(role = m.role) ?: m }
-        loadLatest()
+        messages.upsertMany(page.list("data").map { toMessage(it) })
+        hasOlder = page.bool("hasMore")
         held = held.filter { it.seq > lastSeq }.toMutableList()
         gapFailures = 0
         // Events between the old and the new lastSeq were skipped: their messages were never counted.
@@ -385,6 +443,7 @@ class Conversation internal constructor(private val chat: ByoTalkChat, c: Server
     internal fun markRemoved() {
         if (removed) return
         removed = true
+        close()
         emit(ConversationEvent.Removed)
         chat.dropConversation(id)
     }

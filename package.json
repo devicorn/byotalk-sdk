@@ -10,8 +10,10 @@
   },
   "files": [
     "dist",
+    "ai",
     "calls",
     "react-native",
+    "server",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

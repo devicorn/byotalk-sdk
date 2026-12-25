@@ -49,8 +49,9 @@ internal class RestClient(baseUrl: String, private val env: String, private val 
         var refreshed = false
         var attempt = 0
         while (true) {
+            val token = auth.get()
             val req = Request.Builder().url(url).method(method, reqBody)
-                .header("authorization", "Bearer ${auth.get()}")
+                .header("authorization", "Bearer $token")
                 .header("byotalk-env", env)
                 .apply { if (idemKey != null) header("idempotency-key", idemKey) }
                 .build()
@@ -72,7 +73,7 @@ internal class RestClient(baseUrl: String, private val env: String, private val 
             val err = errorFromBody(status, parsed)
             if (err.code == "token_expired" && !refreshed && auth.canRefresh) {
                 refreshed = true
-                auth.refresh()
+                auth.invalidate(token) // the next round gets a new one
                 continue
             }
             if (retrySafe && attempt < 3 && (status >= 500 || status == 429)) {

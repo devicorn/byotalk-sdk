@@ -34,7 +34,7 @@ type Body = { messages: Record<string, unknown>[]; tools?: unknown[]; [k: string
 const servers: (() => void)[] = [];
 afterEach(() => servers.splice(0).forEach((close) => close()));
 
-async function endpoint(turns: (unknown[] | { status: number; body: string })[]) {
+async function endpoint(turns: (unknown[] | { status: number; body: string })[], done = "data: [DONE]\n\n") {
   const seen: { body: Body; headers: IncomingMessage["headers"]; url: string }[] = [];
   const server = createServer((req, res) => {
     let raw = "";
@@ -45,7 +45,7 @@ async function endpoint(turns: (unknown[] | { status: number; body: string })[])
       if (!Array.isArray(turn)) return void res.writeHead(turn.status, { "content-type": "application/json" }).end(turn.body);
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(": OPENROUTER PROCESSING\n\n");
-      const all = turn.map((t) => `data: ${JSON.stringify(t)}\n\n`).join("") + "data: [DONE]\n\n";
+      const all = turn.map((t) => `data: ${JSON.stringify(t)}\n\n`).join("") + done;
       // Cut in odd places, through multi-byte characters too.
       const bytes = Buffer.from(all);
       for (let i = 0; i < bytes.length; i += 7) res.write(bytes.subarray(i, i + 7));
@@ -295,5 +295,27 @@ describe("signs of life", () => {
     expect(await silent(model)).toBeGreaterThanOrEqual(2);
     const graph = new StateGraph(MessagesAnnotation).addNode("a", async (s) => ({ messages: [await model.invoke(s.messages)] })).addEdge("__start__", "a").compile();
     expect(await silent(graph)).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("incomplete streams and odd tool results", () => {
+  it("does not take a stream that was cut for a whole reply", async () => {
+    const cut = await endpoint([[delta({ content: "The price is" })]], "");
+    await expect(read({ baseUrl: cut.baseUrl, model: "m" })).rejects.toMatchObject({ code: "llm_failed" });
+  });
+  it("accepts either end marker", async () => {
+    const reason = await endpoint([[delta({ content: "whole" }, "stop")]], "");
+    expect(await read({ baseUrl: reason.baseUrl, model: "m" })).toBe("whole");
+    const marker = await endpoint([[delta({ content: "whole" })]]);
+    expect(await read({ baseUrl: marker.baseUrl, model: "m" })).toBe("whole");
+  });
+  it("tells the model that a tool ran when its result is not plain JSON", async () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    for (const [result, text] of [[{ id: 12n }, '{"id":"12"}'], [circular, "cannot be shown"]] as const) {
+      const e = await endpoint([toolTurn, doneTurn]);
+      await read({ baseUrl: e.baseUrl, model: "m" }, { tools: [{ ...order, execute: () => result }] });
+      expect(String(e.seen[1]!.body.messages.at(-1)!.content)).toContain(text);
+    }
   });
 });

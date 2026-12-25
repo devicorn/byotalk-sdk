@@ -46,6 +46,8 @@ const chat = new Chat({
 });
 ```
 
+The SDK calls `token` again before the token expires, and when the server refuses it. Create a new token on every call: do not cache it.
+
 Never put a secret key in client code.
 
 ## React Native

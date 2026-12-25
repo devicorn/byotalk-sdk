@@ -84,6 +84,9 @@ function setup() {
     prompt: async () => {},
     /** Runs before the server answers `call.start`. */
     beforeStart: async () => {},
+    /** What chat.disconnect() does first. */
+    disconnect: () => chat.closers.forEach((close) => close()),
+    listeners: () => [...frames.values()].flat().length + chat.closers.size,
     fire: (event: string, d?: unknown) => frames.get(event)?.forEach((f) => f(d)),
     live: () => tracks.filter((t) => t.readyState === "live"),
     client: undefined as unknown as CallClient,
@@ -91,9 +94,14 @@ function setup() {
   const media = { url: "ws://localhost:1", token: "t", iceServers: [] };
   const chat = {
     userId: "me",
+    closers: new Set<() => void>(),
     transport: {
       isOpen: true,
-      on: (e: string, cb: Handler) => frames.set(e, [...(frames.get(e) ?? []), cb]),
+      state: "connected",
+      on: (e: string, cb: Handler) => {
+        frames.set(e, [...(frames.get(e) ?? []), cb]);
+        return () => void frames.set(e, frames.get(e)!.filter((x) => x !== cb));
+      },
       request: async (t: string, d: { callId?: string }) => {
         rpcs.push(t);
         if (t === "call.start") {
@@ -216,6 +224,52 @@ describe("starting and answering", () => {
     expect(b).toBe(a);
     expect(s.live()).toHaveLength(1);
     expect(s.rpcs).not.toContain("call.leave");
+  });
+
+  it("two quick taps on the answer button join once", async () => {
+    const s = setup();
+    const call = await ringing(s);
+    const g = gate();
+    s.prompt = () => g.wait;
+    const taps = [call.accept(), call.accept()];
+    await flush();
+    expect(call.state).toBe("connecting");
+    await call.leave();
+    g.open();
+    for (const tap of taps) await expect(tap).rejects.toMatchObject({ code: "call_ended" });
+    expect(s.tracks).toHaveLength(1);
+    expect(s.live()).toEqual([]);
+  });
+
+  it("chat.disconnect() hangs up and releases the microphone", async () => {
+    const s = setup();
+    const call = await s.client.start("c1");
+    s.disconnect();
+    await flush();
+    expect(call.state).toBe("ended");
+    expect(s.rpcs).toContain("call.leave");
+    expect(s.live()).toEqual([]);
+  });
+
+  it("chat.disconnect() during the microphone prompt: nobody is rung", async () => {
+    const s = setup();
+    const g = gate();
+    s.prompt = () => g.wait;
+    const start = s.client.start("c1");
+    await flush();
+    s.disconnect();
+    g.open();
+    await expect(start).rejects.toMatchObject({ code: "cancelled" });
+    expect(s.rpcs).toEqual([]);
+    expect(s.live()).toEqual([]);
+  });
+
+  it("dispose() hangs up and stops listening", async () => {
+    const s = setup();
+    const call = await s.client.start("c1");
+    await s.client.dispose();
+    expect(call.state).toBe("ended");
+    expect(s.listeners()).toBe(0);
   });
 
   it("hanging up during the answer prompt does not join", async () => {

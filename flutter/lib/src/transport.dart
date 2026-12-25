@@ -20,6 +20,9 @@ WebSocketChannel _defaultConnector(Uri uri, Iterable<String> protocols) =>
 
 const _liveness = Duration(seconds: 60);
 
+/// Longest wait for the handshake, and then for the hello.
+const _connectLimit = Duration(seconds: 15);
+
 class Transport {
   final String realtimeUrl;
   final String env;
@@ -47,7 +50,16 @@ class Transport {
   Timer? _reconnectTimer;
   Timer? _livenessTimer;
   DateTime _lastFrameAt = DateTime.now();
+
+  /// The token of the current socket.
+  String _token = '';
+
+  /// The server refused [_token] and no new one is here yet.
+  bool _tokenRefused = false;
+
+  /// The current token already replaced a refused one: a second refusal is final.
   bool _authRefreshed = false;
+  DateTime? _warnedAt;
 
   Transport({
     required this.realtimeUrl,
@@ -69,6 +81,8 @@ class Transport {
     if (_wanted) return;
     _wanted = true;
     _attempt = 0;
+    _tokenRefused = false;
+    _authRefreshed = false;
     _open();
   }
 
@@ -115,7 +129,7 @@ class Transport {
   }
 
   Future<void> _open() async {
-    if (!_wanted) return;
+    if (!_wanted || _ch != null) return;
     setState(_attempt == 0 && state != ChatConnectionState.reconnecting
         ? ChatConnectionState.connecting
         : ChatConnectionState.reconnecting);
@@ -123,9 +137,19 @@ class Transport {
     try {
       token = await auth.get();
     } catch (err) {
-      return _fail(err is ChatException ? err : ChatException('token_invalid', '$err', type: 'authentication'));
+      if (!_wanted || _ch != null) return;
+      final e = ChatException.from(err);
+      if (e.type == 'authentication') return _fail(e);
+      // The provider could not reach its server: that is an outage like any other, not the end of the chat.
+      onError(e);
+      return _scheduleReconnect();
     }
-    if (!_wanted) return;
+    if (!_wanted || _ch != null) return;
+    _token = token;
+    if (_tokenRefused) {
+      _tokenRefused = false;
+      _authRefreshed = true;
+    }
     final base = realtimeUrl.replaceAll(RegExp(r'/$'), '');
     final uri = Uri.parse('$base/v1').replace(queryParameters: {'env': env, 'sdk': sdk});
     final WebSocketChannel ch;
@@ -136,6 +160,8 @@ class Transport {
     }
     _ch = ch;
     hello = null;
+    _lastFrameAt = DateTime.now();
+    _startLiveness();
     _sub = ch.stream.listen(
       (data) {
         if (_ch != ch) return;
@@ -168,7 +194,6 @@ class Transport {
       't': 'auth',
       'd': {'token': token}
     }));
-    _startLiveness();
   }
 
   void _onFrame(Frame f) {
@@ -207,10 +232,16 @@ class Transport {
   }
 
   Future<void> _refreshToken() async {
-    if (!auth.canRefresh) return;
+    // Tokens that live 5 minutes or less make the server warn again right after each refresh: do not go round in circles.
+    // If the token does run out, the server closes with 4001 and the reconnect gets a new one.
+    final now = DateTime.now();
+    if (!auth.canRefresh || (_warnedAt != null && now.difference(_warnedAt!) < const Duration(seconds: 30))) return;
+    _warnedAt = now;
     try {
+      final ch = _ch;
       final token = await auth.refresh();
       await request('token.refresh', {'token': token});
+      if (ch != null && _ch == ch) _token = token; // this socket lives on the new token now
     } catch (err) {
       onError(ChatException.from(err));
     }
@@ -235,10 +266,9 @@ class Transport {
       case 4001:
         // Token problem: refresh once through the provider, else give up.
         if (auth.canRefresh && !_authRefreshed) {
-          _authRefreshed = true;
-          auth.refresh().then((_) => _scheduleReconnect(0),
-              onError: (Object e) => _fail(e is ChatException ? e : err('token_invalid', 'authentication')));
-          return;
+          auth.invalidate(_token);
+          _tokenRefused = true;
+          return _scheduleReconnect(0); // _open() gets the new token
         }
         return _fail(err('token_invalid', 'authentication'));
       case 4003:
@@ -295,7 +325,7 @@ class Transport {
     _livenessTimer?.cancel();
     _livenessTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       final ch = _ch;
-      if (ch != null && DateTime.now().difference(_lastFrameAt) > _liveness) {
+      if (ch != null && DateTime.now().difference(_lastFrameAt) > (hello == null ? _connectLimit : _liveness)) {
         _dropSocket(ChatException('network', 'Connection lost', type: 'network'));
         ch.sink.close(4000, 'liveness timeout');
         _scheduleReconnect();

@@ -27,6 +27,8 @@ struct WireFrame: Decodable, Sendable {
 }
 
 private let livenessMs = 60_000
+/// Longest wait for the handshake and the hello.
+private let connectMs = 15_000
 
 @MainActor
 final class Transport {
@@ -51,7 +53,13 @@ final class Transport {
     private var reconnectTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
     private var lastFrameAt = Date()
+    /// The token of the current socket.
+    private var token = ""
+    /// The server refused `token` and no new one is here yet.
+    private var tokenRefused = false
+    /// The current token already replaced a refused one: a second refusal is final.
     private var authRefreshed = false
+    private var warnedAt = Date.distantPast
     private var pathMonitor: NWPathMonitor?
     private var wasOnline = true
     private var foregroundObserver: NSObjectProtocol?
@@ -63,6 +71,11 @@ final class Transport {
         comps.queryItems = [URLQueryItem(name: "env", value: env), URLQueryItem(name: "sdk", value: sdk)]
         url = comps.url!
         self.auth = auth
+    }
+
+    // An app that drops the chat without disconnect(): a running task keeps its session, and with it the socket, alive.
+    deinit {
+        session.invalidateAndCancel()
     }
 
     func setState(_ s: ConnectionState) {
@@ -77,6 +90,8 @@ final class Transport {
         guard !wanted else { return }
         wanted = true
         attempt = 0
+        tokenRefused = false
+        authRefreshed = false
         if state == .failed { state = .disconnected }
         watchOnline()
         Task { await open() }
@@ -159,15 +174,25 @@ final class Transport {
     }
 
     private func open() async {
-        guard wanted else { return }
+        guard wanted, ws == nil else { return }
         setState(attempt == 0 && state != .reconnecting ? .connecting : .reconnecting)
         let token: String
         do {
             token = try await auth.get()
         } catch {
-            return fail(ChatError.from(error, code: "token_invalid"))
+            guard wanted, ws == nil else { return }
+            let err = ChatError.from(error, code: "token_invalid")
+            if err.type == "authentication" { return fail(err) }
+            // The provider could not reach its server: that is an outage like any other, not the end of the chat.
+            onError?(err)
+            return scheduleReconnect()
         }
         guard wanted, ws == nil else { return }
+        self.token = token
+        if tokenRefused {
+            tokenRefused = false
+            authRefreshed = true
+        }
         let task = session.webSocketTask(with: url, protocols: ["chat.v1"])
         ws = task
         hello = nil
@@ -227,10 +252,15 @@ final class Transport {
     }
 
     private func refreshToken() async {
-        guard auth.canRefresh else { return }
+        // Tokens that live 5 minutes or less make the server warn again right after each refresh: do not go round in circles.
+        // If the token does run out, the server closes with 4001 and the reconnect gets a new one.
+        guard auth.canRefresh, Date().timeIntervalSince(warnedAt) >= 30 else { return }
+        warnedAt = Date()
         do {
+            let socket = ws
             let token = try await auth.refresh()
             _ = try await request("token.refresh", ["token": .string(token)])
+            if let socket, ws === socket { self.token = token } // this socket lives on the new token now
         } catch {
             onError?(ChatError.from(error))
         }
@@ -248,14 +278,12 @@ final class Transport {
         case 4001:
             // Token problem: refresh once through the provider, else give up.
             if auth.canRefresh && !authRefreshed {
-                authRefreshed = true
+                tokenRefused = true
+                let refused = token
+                setState(.reconnecting)
                 Task {
-                    do {
-                        _ = try await auth.refresh()
-                        scheduleReconnect(0)
-                    } catch {
-                        fail(error as? ChatError ?? err("token_invalid", "authentication"))
-                    }
+                    await auth.invalidate(refused)
+                    if ws == nil { scheduleReconnect(0) } // open() gets the new token
                 }
                 return
             }
@@ -318,7 +346,7 @@ final class Transport {
             while !Task.isCancelled {
                 await sleep(ms: 5_000)
                 guard let self, !Task.isCancelled, let ws = self.ws else { return }
-                if Date().timeIntervalSince(self.lastFrameAt) * 1000 > Double(livenessMs) {
+                if Date().timeIntervalSince(self.lastFrameAt) * 1000 > Double(self.hello == nil ? connectMs : livenessMs) {
                     self.dropSocket()
                     ws.cancel(with: URLSessionWebSocketTask.CloseCode(rawValue: 4000) ?? .goingAway, reason: Data("liveness timeout".utf8))
                     self.scheduleReconnect()

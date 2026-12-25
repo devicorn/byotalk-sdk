@@ -35,7 +35,7 @@ describe("createCalls", () => {
   const load = M._load;
   M._load = (id, ...rest) => (id === "react-native-webrtc" ? { registerGlobals, mediaDevices } : load(id, ...rest));
   afterAll(() => void (M._load = load));
-  const chat = { userId: "u1", transport: { on: () => () => {}, isOpen: false } } as never;
+  const chat = { userId: "u1", closers: new Set(), transport: { on: () => () => {}, isOpen: false } } as never;
 
   it("explains what to do when the native module is missing (Expo Go), then works once it is there", async () => {
     const { createCalls } = await import("../../packages/react-native-calls/src/index.js");

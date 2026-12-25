@@ -27,6 +27,9 @@ class ChatException implements Exception {
 
   bool get retryable => _retryable.contains(code) || (status != null && status! >= 500);
 
+  /// True when trying again later can work.
+  bool get temporary => retryable || code == 'timeout' || code == 'network';
+
   /// Builds the error from a REST error body `{error: {code, type, message, requestId, retryAfterMs}}`.
   factory ChatException.fromBody(int status, Object? body) {
     final e = body is Map && body['error'] is Map ? body['error'] as Map : const {};

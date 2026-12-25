@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Calls: `calls.dispose()` hangs up and stops listening, for apps that create more than one `CallClient`.
+
+### Fixed
+
+- Tokens: `connect()` rejects with the real reason, such as `token_invalid`, instead of a general "Connection failed".
+- Tokens: the Kotlin, Swift and Dart SDKs now recover from a refused token and a failing `token` function like the JavaScript SDK does since 0.7.0.
+- Server SDK: TypeScript projects without `@types/node` compile. `webhooks.verify()` takes any `Uint8Array`, and says so when it gets the parsed JSON instead of the raw body.
+- TypeScript projects with the older `moduleResolution: "node"` find `byotalk/server` and `byotalk/ai`.
+- Messages of one conversation are sent one after the other, so they keep their order when one has to be tried again.
+- Unsent messages are shown again after the app restarts, with their attachments. A message that got a temporary server error is tried again without waiting for the next reconnect.
+- Signing out: unsent messages are never sent as the next user. A `send()` that was still waiting rejects with the code `signed_out`.
+- `disconnect()` ends a `connect()` that is still waiting, which rejects with the code `disconnected`, and stops all retries.
+- Conversation list: a message that arrives while the list loads no longer disappears from it, and an old event no longer replaces a newer last message.
+- Calls: two quick taps on the answer button join once. `chat.disconnect()` hangs up and releases the camera and microphone, also while a call is starting.
+- AI agents: `stop()` during the start stops the agent.
+- AI agents: a reply that the LLM endpoint cuts off is an `llm_failed` error, so the next provider answers. Before, the half reply was sent as complete.
+- AI agents: when the server is unreachable in the middle of a long answer, the agent sends the rest afterwards, without asking the LLM again or repeating a part.
+- AI agents: a tool that returns a `BigInt` or a circular object no longer ends the turn.
+- CLI: a MongoDB URL without a database name is refused with a clear message, and the printed connection string signs the writer in with the right `authSource`.
+- Kotlin, Swift and Dart: a `token` function or a handshake that never finishes times out and is tried again.
+- Kotlin, Swift and Dart: after a reconnect all missed messages are loaded, also when there are many. Conversations that the user left meanwhile disappear from the list. A sync that fails is tried again and no longer drops the connection.
+- Kotlin, Swift and Dart: unsent messages keep their order, survive a restart when storage is set, and `retry()` never sends one twice.
+- Kotlin, Swift and Dart: after a change of user nothing of the previous user is shown or sent.
+- Swift: a `Conversation` that outlives its `Chat` no longer crashes the app.
+
 ## 0.8.0
 
 ### Added

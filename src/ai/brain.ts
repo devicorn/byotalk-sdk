@@ -76,7 +76,13 @@ async function callTool(req: LLMRequest, name: string, args: unknown): Promise<s
   if (!tool) return JSON.stringify({ error: `There is no tool called ${name}` });
   req.signal.throwIfAborted();
   const out = await tool.execute(args, req.toolContext);
-  return typeof out === "string" ? out : (JSON.stringify(out ?? { ok: true }) ?? "");
+  if (typeof out === "string") return out;
+  try {
+    return JSON.stringify(out ?? { ok: true }, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v)) ?? "";
+  } catch {
+    // The tool did its work. Failing here would hide that from the model.
+    return JSON.stringify({ ok: true, note: "The tool ran, but its result cannot be shown" });
+  }
 }
 
 const parametersOf = (t: AgentTool): Rec => t.parameters ?? { type: "object", properties: {} };
@@ -111,12 +117,13 @@ export const endpointUrl = (e: OpenAICompatible, path: string) => {
 export const endpointHeaders = (e: OpenAICompatible): Record<string, string> => ({ ...(e.apiKey ? { authorization: `Bearer ${e.apiKey}` } : {}), ...e.headers });
 
 /** The JSON payloads of a server-sent event stream. Comments (OpenRouter's keep-alive) and other fields are skipped. */
-async function* sse(body: ReadableStream<Uint8Array>): AsyncGenerator<Rec> {
+async function* sse(body: ReadableStream<Uint8Array>, end: { seen: boolean }): AsyncGenerator<Rec> {
   const decoder = new TextDecoder();
   let buf = "";
   const parse = (line: string): Rec | undefined => {
     if (!line.startsWith("data:")) return undefined;
     const data = line.slice(5).trim();
+    if (data === "[DONE]") end.seen = true;
     if (!data || data === "[DONE]") return undefined;
     const v: unknown = JSON.parse(data);
     return isRecord(v) ? v : undefined;
@@ -221,7 +228,9 @@ function openaiCompatible(e: OpenAICompatible): Brain {
           signal: req.signal,
         });
         if (!res.ok || !res.body) throw new AgentError("llm_failed", await failure("The LLM endpoint", res, e.apiKey), { cause: { status: res.status } });
-        const events = /json/.test(res.headers.get("content-type") ?? "") ? [(await res.json()) as Rec] : sse(res.body);
+        const whole = /json/.test(res.headers.get("content-type") ?? "");
+        const end = { seen: whole };
+        const events = whole ? [(await res.json()) as Rec] : sse(res.body, end);
         const msg = new StepMessage();
         for await (const ev of events) {
           if (ev.error) {
@@ -230,6 +239,7 @@ function openaiCompatible(e: OpenAICompatible): Brain {
           }
           const choice = Array.isArray(ev.choices) ? (ev.choices[0] as unknown) : undefined;
           if (!isRecord(choice)) continue; // e.g. the usage event
+          if (choice.finish_reason) end.seen = true;
           const delta = choice.delta ?? choice.message;
           if (isRecord(delta)) {
             msg.add(delta);
@@ -242,6 +252,8 @@ function openaiCompatible(e: OpenAICompatible): Brain {
           if (choice.finish_reason === "content_filter") throw new AgentError("llm_refused", "The provider's content filter stopped the reply");
           if (choice.finish_reason === "error") throw new AgentError("llm_failed", "The LLM endpoint ended the reply with an error");
         }
+        // Half an answer must not pass for a whole one, and a tool must not run with half its arguments.
+        if (!end.seen) throw new AgentError("llm_failed", "The LLM endpoint closed the connection before the reply was complete");
         if (!msg.calls.length) return;
         messages.push(msg.toMessage());
         for (const c of msg.calls) {

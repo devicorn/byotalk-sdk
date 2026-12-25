@@ -116,6 +116,7 @@ async function migrateMysql(url: string, schema: string, role: string | null, pa
 // ------------------------------------------------------------------ MongoDB
 
 async function migrateMongo(url: string, schema: string, role: string | null, password: string | null): Promise<boolean> {
+  parseMongoUrl(url); // without a database name, the collections would end up in "test"
   const { MongoClient } = await import("mongodb");
   const client = new MongoClient(url, { serverSelectionTimeoutMS: 10_000 });
   await client.connect();
@@ -155,13 +156,25 @@ async function migrateMongo(url: string, schema: string, role: string | null, pa
 
 // ------------------------------------------------------------------ main
 
-function runtimeUrl(engine: Engine, adminUrl: string, role: string, password: string): string {
+/** `new URL` cannot read a MongoDB URL with several hosts. */
+function parseMongoUrl(url: string): { scheme: string; hosts: string; database: string; query: string } {
+  const m = /^(mongodb(?:\+srv)?:\/\/)(?:[^/?]*@)?([^/?@]+)\/([^/?]+)(?:\?(.*))?$/.exec(url);
+  if (!m) throw new Error("The URL must name a database: mongodb://user:pass@host:27017/<database>");
+  return { scheme: m[1]!, hosts: m[2]!, database: m[3]!, query: m[4] ?? "" };
+}
+
+// How the admin signs in. The writer has a password of its own, in the database that holds the collections.
+const MONGO_ADMIN_OPTIONS = new Set(["authsource", "authmechanism", "authmechanismproperties", "tlscertificatekeyfile", "tlscertificatekeyfilepassword"]);
+
+export function runtimeUrl(engine: Engine, adminUrl: string, role: string, password: string): string {
   if (engine === "mongodb") {
-    const db = adminUrl.replace(/^mongodb(\+srv)?:\/\/[^/]*\//, "").split("?")[0];
-    const withCreds = adminUrl.replace(/^(mongodb(?:\+srv)?:\/\/)(?:[^@/]*@)?/, `$1${encodeURIComponent(role)}:${encodeURIComponent(password)}@`);
-    return /[?&]authSource=/.test(withCreds) ? withCreds : `${withCreds}${withCreds.includes("?") ? "&" : "?"}authSource=${db}`;
+    const { scheme, hosts, database, query } = parseMongoUrl(adminUrl);
+    const options = query.split("&").filter((o) => o && !MONGO_ADMIN_OPTIONS.has(o.split("=")[0]!.toLowerCase()));
+    return `${scheme}${encodeURIComponent(role)}:${encodeURIComponent(password)}@${hosts}/${database}?${[...options, `authSource=${database}`].join("&")}`;
   }
   const u = new URL(adminUrl);
+  // Drivers let these win over the user and password in front of the host.
+  for (const k of ["user", "password"]) u.searchParams.delete(k);
   u.username = role;
   u.password = password;
   if (engine === "postgres" && !u.searchParams.has("sslmode")) u.searchParams.set("sslmode", "verify-full");

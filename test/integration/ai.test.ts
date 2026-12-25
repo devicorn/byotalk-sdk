@@ -326,9 +326,9 @@ async function phone(user: string, cid: string, join?: CallInfo) {
 const status = async (id: string) => (await server.request<{ call?: CallInfo } & CallInfo>("GET", `/v1/calls/${id}`)) as CallInfo & { call?: CallInfo };
 
 /** Runs `fn` with the agent's requests to the server going through `change`. */
-async function through(change: (path: string, send: () => Promise<unknown>) => Promise<unknown>, fn: () => Promise<void>) {
+async function through(change: (path: string, send: () => Promise<unknown>, method: string) => Promise<unknown>, fn: () => Promise<void>) {
   const original = server.request.bind(server) as (...args: unknown[]) => Promise<unknown>;
-  (server as { request: unknown }).request = (...args: unknown[]) => change(String(args[1]), () => original(...args));
+  (server as { request: unknown }).request = (...args: unknown[]) => change(String(args[1]), () => original(...args), String(args[0]));
   try {
     await fn();
   } finally {
@@ -418,7 +418,7 @@ describe("chat, when something goes wrong", () => {
     const conv = await chat.conversations.get(cid);
     let refused = 0;
     await through(
-      (path, send) => (path.endsWith(`/${cid}/messages`) && refused++ === 0 ? Promise.reject(Object.assign(new Error("Unavailable"), { status: 503 })) : send()),
+      (path, send, method) => (method === "POST" && path.endsWith(`/${cid}/messages`) && refused++ === 0 ? Promise.reject(Object.assign(new Error("Unavailable"), { status: 503 })) : send()),
       async () => {
         await conv.send({ text: "hi" });
         await wait(5_000);
@@ -427,6 +427,30 @@ describe("chat, when something goes wrong", () => {
     expect(refused).toBeGreaterThan(1);
     expect(await said(cid, userId)).toEqual(["Here you are"]);
   });
+
+  it("sends the rest of a long answer when the server did not take its second part", async () => {
+    let asked = 0;
+    const long = Array.from({ length: 1_500 }, (_, i) => `word${i}`).join(" ");
+    const { a, userId } = await agent({ llm: () => (asked++, long) });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    const conv = await chat.conversations.get(cid);
+    let sent = 0;
+    await through(
+      // The first part goes through. The second fails for all six tries of the first attempt, which take 30 seconds.
+      (path, send, method) => (method === "POST" && path.endsWith(`/${cid}/messages`) && ++sent > 1 && sent < 8 ? Promise.reject(Object.assign(new Error("Unavailable"), { status: 503 })) : send()),
+      async () => {
+        await conv.send({ text: "tell me everything" });
+        await until(async () => (await said(cid, userId)).length > 1, 55_000);
+        await wait(1_000);
+      },
+    );
+    expect(asked).toBe(1);
+    const parts = await said(cid, userId);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.join(" ").split(/\s+/)).toEqual(long.split(" "));
+  }, 70_000);
 
   it("does not answer what was written while a person had taken over", async () => {
     const { a, userId } = await agent({ llm: (r) => `Re: ${last(r)}` });

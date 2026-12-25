@@ -58,7 +58,7 @@ final class RestClient: Sendable {
             let err = ChatError.fromBody(status: res.statusCode, data: data)
             if err.code == "token_expired" && !refreshed && auth.canRefresh {
                 refreshed = true
-                _ = try await auth.refresh()
+                await auth.invalidate(token) // the next round gets a new one
                 continue
             }
             if retrySafe && attempt < 3 && (res.statusCode >= 500 || res.statusCode == 429) {

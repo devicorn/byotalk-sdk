@@ -46,5 +46,11 @@ final class Broadcaster<T: Sendable> {
         for c in continuations.values { c.yield(v) }
     }
 
+    /// Ends every listener's loop.
+    func finish() {
+        for c in continuations.values { c.finish() }
+        continuations = [:]
+    }
+
     var isEmpty: Bool { continuations.isEmpty }
 }
