@@ -213,7 +213,7 @@ await agent.start();
   }
   ```
 
-  Run the agent on a server with a fast connection to your providers. `agent.on("call_turn", (t) => console.log(t.totalMs, t.answerMs, t.sttMs, t.thinkMs, t.speakMs))` shows which step makes callers wait. `totalMs` ends at the first sound, `answerMs` at the first sound of the answer itself: a filler hides a slow model from the first, not from the second.
+  Run the agent on a server with a fast connection to your providers. `agent.on("call_turn", (t) => console.log(t.totalMs, t.answerMs, t.sttMs, t.thinkMs, t.speakMs))` shows which step makes callers wait. `totalMs` ends at the first sound, `answerMs` at the first sound of the answer itself: a filler hides a slow model from the first, not from the second. With a filler for tools, the model is told not to announce a tool itself.
 - Speech recognition gets names and mixed languages right more often when it knows them. Fields for the provider go into `body`, and a list becomes repeated form fields: `stt: { baseUrl, model, apiKey, body: { keywords: ["ByoTalk"], languages: ["hi", "en"] } }`.
 - `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.
 - `agent.handleWebhook(rawBody, headers)` answers chat from a serverless function.
