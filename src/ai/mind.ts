@@ -123,6 +123,7 @@ export interface ReplyRequest {
   signal: AbortSignal;
   pause: () => Promise<void>;
   endCall?: () => void;
+  setMetadata?: (data: Record<string, unknown>) => void;
   /** Called before every tool. False: an earlier attempt at this answer already ran tools, so none may run now. */
   onTool?: () => Promise<boolean>;
 }
@@ -271,6 +272,7 @@ export class Mind {
             },
           }
         : {}),
+      ...(r.setMetadata ? { setMetadata: r.setMetadata } : {}),
     });
     const tools = this.o.tools.map((t): AgentTool => ({
       ...t,

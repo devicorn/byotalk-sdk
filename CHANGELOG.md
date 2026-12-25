@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- AI agents: your own data on a chat answer. `chat.metadata` takes an object, or a function that gets the answer and returns one. A tool or your own model function adds to it with `ctx.setMetadata()`, for example the sources of the answer. It arrives in `message.metadata`, next to `ai: true`. Data that is larger than 4,096 bytes or nested more than 5 levels deep is left out and reported as an `error`; the answer is still sent.
+
+### Changed
+
+- AI agents: the agent asks the API about one user at a time to find out whether it is another agent, instead of loading the list of all agents. This works with any number of agents. If an environment has more than 100, update the package in every agent.
+
 ## 0.10.1
 
 ### Fixed

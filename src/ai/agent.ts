@@ -174,6 +174,7 @@ export class ByotalkAgent {
       collectMs: o.chat?.collectMs ?? 1_000,
       historyLimit: Math.min(100, Math.max(1, o.chat?.historyLimit ?? 30)),
       catchUpMinutes: o.chat?.catchUpMinutes ?? 5,
+      ...(o.chat?.metadata ? { metadata: o.chat.metadata } : {}),
       server: o.server,
       agentId: o.userId,
       name,

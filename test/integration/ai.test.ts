@@ -46,6 +46,9 @@ async function person(user = `user_${++n}`) {
 }
 const direct = async (a: string, b: string) => (await server.conversations.create({ type: "direct", members: [a, b] })).id as string;
 const said = async (cid: string, by: string) => (await server.messages.list(cid)).data.filter((m: { senderId: string }) => m.senderId === by).map((m: { text: string }) => m.text).reverse() as string[];
+/** The metadata of every message the agent sent, oldest first. */
+const data = async (cid: string, by: string) =>
+  (await server.messages.list(cid)).data.filter((m: { senderId: string }) => m.senderId === by).map((m: { metadata: unknown }) => m.metadata).reverse() as Record<string, unknown>[];
 const last = (r: LLMRequest) => String(r.messages.at(-1)!.content);
 
 beforeAll(async () => {
@@ -335,6 +338,124 @@ async function through(change: (path: string, send: () => Promise<unknown>, meth
     (server as { request: unknown }).request = original;
   }
 }
+
+describe("chat, the app's own data on an answer", () => {
+  const ask = async (userId: string, text = "hi") => {
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    await (await chat.conversations.get(cid)).send({ text });
+    await until(async () => (await said(cid, userId)).length);
+    return { cid, user };
+  };
+
+  it("sends what the options and the tools add, and the tool wins", async () => {
+    const seen: unknown[] = [];
+    const { a, userId, errors } = await agent({
+      tools: [
+        {
+          name: "search",
+          description: "Searches the docs",
+          execute: (_, ctx) => {
+            ctx.setMetadata!({ sources: ["/pricing"], from: "tool" });
+            ctx.setMetadata!({ count: 1, ai: false, aiAnswered: 999_999 });
+            return "ok";
+          },
+        },
+      ],
+      llm: async (r) => (await r.tools[0]!.execute({}, r.toolContext), "It is on the pricing page."),
+      chat: { collectMs: 150, metadata: async (answer) => (seen.push(answer), { from: "options", length: answer.text.length }) },
+    });
+    await a.start();
+    const { cid, user } = await ask(userId);
+    const [m] = await data(cid, userId);
+    expect(m).toEqual({ sources: ["/pricing"], from: "tool", count: 1, length: 26, ai: true, aiAnswered: expect.any(Number) });
+    expect(m!.aiAnswered).not.toBe(999_999);
+    expect(seen).toEqual([{ channel: "chat", agentId: userId, conversationId: cid, user: expect.objectContaining({ id: user }), text: "It is on the pricing page.", fallback: false }]);
+    expect(errors).toEqual([]);
+  });
+
+  it("starts every answer without the data of the one before", async () => {
+    let first = true;
+    const { a, userId } = await agent({ llm: (r) => (first && r.toolContext.setMetadata!({ only: "first" }), (first = false), `Re: ${last(r)}`), chat: { collectMs: 150, metadata: { brand: "acme" } } });
+    await a.start();
+    const { chat, user } = await person();
+    const cid = await direct(user, userId);
+    const conv = await chat.conversations.get(cid);
+    await conv.send({ text: "one" });
+    await until(async () => (await said(cid, userId)).length === 1);
+    await conv.send({ text: "two" });
+    await until(async () => (await said(cid, userId)).length === 2);
+    const [one, two] = await data(cid, userId);
+    expect(one).toMatchObject({ brand: "acme", only: "first" });
+    expect(two).toMatchObject({ brand: "acme" });
+    expect(two).not.toHaveProperty("only");
+  });
+
+  it("puts it on every part of a long answer", async () => {
+    const { a, userId } = await agent({ llm: () => Array.from({ length: 1_500 }, (_, i) => `word${i}`).join(" "), chat: { collectMs: 150, metadata: { brand: "acme" } } });
+    await a.start();
+    const { cid } = await ask(userId);
+    await until(async () => (await said(cid, userId)).length > 1);
+    await wait(500);
+    for (const m of await data(cid, userId)) expect(m).toMatchObject({ brand: "acme", ai: true });
+  });
+
+  it("tells the function about a failed model", async () => {
+    const { a, userId } = await agent({
+      llm: () => Promise.reject(new Error("no credit")),
+      chat: { collectMs: 150, metadata: ({ fallback }) => ({ fallback }) },
+    });
+    await a.start();
+    const { cid } = await ask(userId);
+    expect((await data(cid, userId))[0]).toMatchObject({ fallback: true });
+  });
+
+  it.each<[string, () => Record<string, unknown>]>([
+    ["too large", () => ({ big: "é".repeat(2_100) })],
+    ["too deep", () => ({ a: { b: { c: { d: { e: {} } } } } })],
+    ["not JSON", () => ({ n: 1n })],
+    [
+      "not there because the function threw",
+      () => {
+        throw new Error("database is down");
+      },
+    ],
+  ])("still answers when the data is %s", async (_, metadata) => {
+    const { a, userId, errors } = await agent({ llm: () => "Hello", chat: { collectMs: 150, metadata } });
+    await a.start();
+    const { cid } = await ask(userId);
+    expect(await said(cid, userId)).toEqual(["Hello"]);
+    expect(await data(cid, userId)).toEqual([{ ai: true, aiAnswered: expect.any(Number) }]);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("takes data up to the limits of the API, and text the database would refuse", async () => {
+    const own = { a: { b: { c: { d: { e: 1 } } } }, ["k\0"]: "a\0b", cut: "👍".slice(0, 1) };
+    const room = 4_096 - Buffer.byteLength(JSON.stringify({ ...own, k: "ab", cut: "\ufffd", ["k\0"]: undefined, pad: "", ai: true, aiAnswered: Number.MAX_SAFE_INTEGER }));
+    const { a, userId, errors } = await agent({ llm: () => "Hello", chat: { collectMs: 150, metadata: { ...own, pad: "x".repeat(room) } } });
+    await a.start();
+    const { cid } = await ask(userId);
+    expect((await data(cid, userId))[0]).toMatchObject({ a: { b: { c: { d: { e: 1 } } } }, k: "ab", cut: "\ufffd", pad: "x".repeat(room) });
+    expect(errors).toEqual([]);
+  });
+});
+
+it("knows an agent among more than a page of them", async () => {
+  const ids = Array.from({ length: 130 }, (_, i) => `many_${String(i).padStart(3, "0")}`);
+  for (const id of ids) await server.request("POST", `/v1/ai/agents/${id}/register`, { chat: true, calls: false });
+  let asked = 0;
+  const { a, userId } = await agent({ llm: () => (asked++, "Hello") });
+  await a.start();
+  for (const id of [ids[0]!, ids[129]!]) {
+    const cid = await direct(id, userId);
+    await server.messages.send(cid, { senderId: id, text: "hi" });
+  }
+  await wait(2_000);
+  expect(asked).toBe(0);
+  const { chat, user } = await person();
+  await (await chat.conversations.get(await direct(user, userId))).send({ text: "hi" });
+  await until(() => asked === 1);
+}, 60_000);
 
 describe("chat, when something goes wrong", () => {
   const lookup = (execute: () => unknown, timeoutMs?: number) => [{ name: "lookup", description: "Looks something up", execute, ...(timeoutMs && { timeoutMs }) }];
