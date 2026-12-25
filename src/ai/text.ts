@@ -129,6 +129,16 @@ const LISTENING = new Set(
     "haan han haa ha hanji haanji ji accha acha achha theek thik hai sahi bilkul हाँ हां हा जी अच्छा ठीक है सही बिल्कुल हम्म हूँ हूं ओके ओह").split(" "),
 );
 
+// What speech recognition invents for noise, from the subtitles it was trained on. Nobody says these to an agent.
+const INVENTED =
+  /^(?:(?:thank you|thanks)(?: so much| very much)? for (?:watching|viewing)(?: (?:the|this|my) video)?|(?:please )?(?:like and )?subscribe(?: to (?:my|the|our) channel)?|(?:subtitles|captions|transcribed|transcription) by .*|.*amara\.org.*|ご視聴ありがとうございました|字幕.*)[\s.!。！]*$/iu;
+
+/** Only a sound in brackets ("[Music]", "(coughs)", "*sighs*"), or a sentence that recognizers write for noise. */
+export function isInvented(text: string): boolean {
+  const t = text.trim();
+  return INVENTED.test(t) || (t !== "" && !/[\p{L}\p{N}]/u.test(t.replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪[^♪]*♪?/gu, "")));
+}
+
 /** "hmm", "ok", "haan": the listener follows, and does not want to take over. */
 export function isBackchannel(text: string): boolean {
   const w = words(text);

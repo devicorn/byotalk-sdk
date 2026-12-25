@@ -5,21 +5,94 @@ import { looksUnfinished } from "./text.js";
 /** Says whether a 20 ms frame (48 kHz mono) contains speech. Called for every frame, in order. */
 export type VoiceDetector = (frame: Int16Array) => boolean;
 
-const FLOOR_FRAMES = 100;
+const FLOOR_FRAMES = 250;
 const FLOOR_MIN_DB = -65;
+/** Louder rooms than this do not make the agent deaf: there the pitch decides. */
+const FLOOR_MAX_DB = -45;
 const THRESHOLD_MIN_DB = -50;
 const ABOVE_FLOOR_DB = 12;
+/** Voices in the background are this much quieter than the person at the phone. */
+const BELOW_SPEAKER_DB = 25;
+const SPEAKER_THRESHOLD_MAX_DB = -40;
+/** Speech without pitch (whispering, "sss") counts when it is this loud. */
+const LOUD_DB = -35;
+const LOUD_ABOVE_FLOOR_DB = 15;
+/** Sounds without pitch belong to the word around them for this long. */
+const PITCH_HOLD_FRAMES = 12;
+const PITCH_MIN = 0.5;
 
-/** Loudness against the background noise, which is the quietest moment of the last two seconds. */
+/** How regular the last 40 ms are, 0 to 1. Voices repeat 70 to 400 times a second; noise does not repeat. */
+function pitchMeter(): { push: (frame: Int16Array) => void; strength: () => number } {
+  const RATE = 4000;
+  const x = new Float32Array((RATE * 40) / 1000);
+  const step = CALL_RATE / RATE;
+  let before = 0;
+  let high = 0;
+  return {
+    push(frame) {
+      const n = Math.floor(frame.length / step);
+      x.copyWithin(0, n);
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        for (let k = 0; k < step; k++) sum += frame[i * step + k]!;
+        const v = sum / step;
+        // Removes what is below about 100 Hz: hum, wind, a hand on the phone.
+        high = 0.855 * (high + v - before);
+        before = v;
+        x[x.length - n + i] = high;
+      }
+    },
+    strength() {
+      const at = (lag: number) => {
+        let xy = 0;
+        let xx = 0;
+        let yy = 0;
+        for (let i = lag; i < x.length; i++) {
+          const a = x[i]!;
+          const b = x[i - lag]!;
+          xy += a * b;
+          xx += a * a;
+          yy += b * b;
+        }
+        return xx && yy ? xy / Math.sqrt(xx * yy) : 0;
+      };
+      let best = 0;
+      let [a, b] = [at(9), at(10)];
+      for (let lag = 11; lag <= 58; lag++) {
+        const c = at(lag);
+        if (b >= a && b >= c && b > best) best = b;
+        [a, b] = [b, c];
+      }
+      return best;
+    },
+  };
+}
+
+/**
+ * Speech is louder than the background of the last five seconds and has a pitch. The background is not the quietest
+ * moment: noise suppression in phones drops to nothing now and then, which would make every other sound look loud.
+ */
 export function energyDetector(): VoiceDetector {
   const recent: number[] = [];
+  const pitch = pitchMeter();
+  let sincePitch = Infinity;
+  let speaker = -Infinity;
   return (frame) => {
     const db = Math.max(FLOOR_MIN_DB, dbfs(rms(frame, 32768)));
     recent.push(db);
     if (recent.length > FLOOR_FRAMES) recent.shift();
     // Until there is something to compare with, assume a quiet line.
-    const floor = recent.length < 10 ? FLOOR_MIN_DB : Math.min(...recent);
-    return db > Math.max(THRESHOLD_MIN_DB, floor + ABOVE_FLOOR_DB);
+    const floor = recent.length < 10 ? FLOOR_MIN_DB : [...recent].sort((a, b) => a - b)[Math.floor(recent.length / 10)]!;
+    pitch.push(frame);
+    sincePitch++;
+    speaker -= 2 * (FRAME_MS / 1000);
+    const threshold = Math.max(THRESHOLD_MIN_DB, Math.min(FLOOR_MAX_DB, floor) + ABOVE_FLOOR_DB, Math.min(SPEAKER_THRESHOLD_MAX_DB, speaker - BELOW_SPEAKER_DB));
+    if (db <= threshold) return false;
+    if (pitch.strength() >= PITCH_MIN) {
+      sincePitch = 0;
+      speaker = speaker === -Infinity ? db - 10 : Math.max(speaker, Math.min(db, speaker + 1));
+    }
+    return sincePitch <= PITCH_HOLD_FRAMES || (db > LOUD_DB && db > floor + LOUD_ABOVE_FLOOR_DB);
   };
 }
 
@@ -32,6 +105,16 @@ const MAX_GAP_MS = 1000;
 const MAX_PART_MS = 30_000;
 /** Shorter sounds are clicks and coughs. */
 const MIN_VOICED_MS = 100;
+/** Without a pause for this long, look whether there are words at all. Doubles each time there are none. */
+const PROBE_MS = 5_000;
+const PROBE_LIMITED_MS = 8_000;
+const MAX_PROBE_MS = 40_000;
+/** Nobody talks this long without taking a breath: answer what was said so far. */
+const MAX_UNBROKEN_MS = 20_000;
+const MAX_TURN_MS = 90_000;
+
+/** Why a turn is over: a pause, a sound that turned out to have no words, or a sound that does not end. */
+export type TurnEnd = "pause" | "noise" | "endless";
 
 export interface EarOptions {
   detector: VoiceDetector;
@@ -45,11 +128,15 @@ export interface EarOptions {
   /** Called for every frame with speech; `ms` is the amount of speech in this turn so far. */
   onVoice: (ms: number) => void;
   /** The turn is over. "" means that nothing was said, null that transcribing failed. */
-  onEnd: (text: string | null) => void;
+  onEnd: (text: string | null, how: TurnEnd, quietMs: number) => void;
 }
 
 interface Attempt {
   controller: AbortController;
+  /** Goes on although the sound goes on. */
+  forced: boolean;
+  /** How many pieces of audio it covers. */
+  upTo: number;
   /** undefined while running, null after a failure. */
   text: string | null | undefined;
 }
@@ -62,7 +149,14 @@ export class Ear {
   private audioMs = 0;
   private voicedMs = 0;
   private silentMs = 0;
+  private turnMs = 0;
+  private unbrokenMs = 0;
   private early = 0;
+  private turn = 0;
+  private words = false;
+  private probing = false;
+  private probeAfter = PROBE_MS;
+  private nextProbe = 0;
   private attempt: Attempt | null = null;
   /** Finished 30 second parts of a very long turn. */
   private parts: Promise<string | null>[] = [];
@@ -76,6 +170,11 @@ export class Ear {
 
   get talking(): boolean {
     return this.audio !== null;
+  }
+
+  /** Words were recognised in the turn that is going on. */
+  get heard(): boolean {
+    return this.audio !== null && this.words;
   }
 
   /** One decoded frame. `timestamp` is the RTP timestamp in 48 kHz samples. */
@@ -106,21 +205,53 @@ export class Ear {
       this.audioMs = (this.audio.reduce((n, a) => n + a.length, 0) / STT_RATE) * 1000;
       this.voicedMs = 3 * ms;
       this.silentMs = 0;
+      this.turnMs = this.audioMs;
+      this.unbrokenMs = 0;
       this.early = 0;
+      this.turn++;
+      this.words = false;
+      this.probing = false;
+      this.nextProbe = this.probeAfter;
       this.o.onStart();
       this.o.onVoice(this.voicedMs);
       return;
     }
+    this.turnMs += ms;
+    this.unbrokenMs += ms;
     if (voice) this.voicedMs += ms;
     if (voice && this.flags.slice(-3).filter(Boolean).length >= 2) {
       // Talking goes on: what was transcribed so far is only a part.
       this.silentMs = 0;
       this.dropAttempt();
       this.o.onVoice(this.voicedMs);
-      if (this.audioMs >= MAX_PART_MS) this.cutPart();
+      if (this.attempt || !this.audio) return;
+      const early = this.o.early?.() ?? true;
+      if (this.unbrokenMs >= MAX_UNBROKEN_MS && this.words) this.start(true);
+      else if (this.turnMs >= MAX_TURN_MS) this.start(true);
+      else if (!this.words && this.turnMs >= (early ? this.nextProbe : Math.max(this.nextProbe, PROBE_LIMITED_MS))) this.probe();
+      else if (this.audioMs >= MAX_PART_MS && !this.probing) this.cutPart();
     } else {
       this.silence(ms);
     }
+  }
+
+  /** Looks whether the sound so far contains words, without waiting for a pause. No words: the turn is over. */
+  probe(): void {
+    if (!this.audio || this.words || this.probing || this.attempt || this.voicedMs < MIN_VOICED_MS) return;
+    const turn = this.turn;
+    const upTo = this.audio.length;
+    this.probing = true;
+    this.nextProbe = this.turnMs + this.probeAfter;
+    void this.o.transcribe(join(this.audio), this.partSignal.signal).catch(() => null).then((text) => {
+      if (this.closed || turn !== this.turn || !this.audio) return;
+      this.probing = false;
+      if (text === null) return;
+      if (text.trim()) return this.understood();
+      // A pause has begun, or an earlier part had words: the usual way decides.
+      if (this.attempt || this.words || this.parts.length) return;
+      this.probeAfter = Math.min(MAX_PROBE_MS, this.probeAfter * 2);
+      this.end("", "noise", upTo);
+    });
   }
 
   /** Call regularly: a muted microphone sends nothing at all, which is silence too. */
@@ -133,7 +264,8 @@ export class Ear {
 
   close(): void {
     this.closed = true;
-    this.dropAttempt();
+    this.attempt?.controller.abort();
+    this.attempt = null;
     this.partSignal.abort();
     this.audio = null;
   }
@@ -145,19 +277,25 @@ export class Ear {
       this.audioMs += (pcm.length / STT_RATE) * 1000;
     } else {
       this.recent.push(pcm);
-      if (this.recent.length > PRE_ROLL_FRAMES) this.recent.shift();
+      // More than that is there after a turn that was ended while the sound went on: it shrinks step by step.
+      this.recent.splice(0, Math.min(2, this.recent.length - PRE_ROLL_FRAMES));
     }
   }
 
   private silence(ms: number): void {
     if (!this.audio) return;
     this.silentMs += ms;
+    if (this.silentMs >= EARLY_MS) this.unbrokenMs = 0;
     this.check();
   }
 
   private check(): void {
     if (!this.audio) return;
     const pause = this.o.pauseMs();
+    if (this.attempt?.forced) {
+      if (this.attempt.text !== undefined) this.end(this.attempt.text ?? "", "endless", this.attempt.upTo);
+      return;
+    }
     if (this.voicedMs < MIN_VOICED_MS && !this.parts.length) {
       if (this.silentMs >= Math.min(pause, EARLY_MS)) this.end("");
       return;
@@ -173,15 +311,16 @@ export class Ear {
     this.end(text);
   }
 
-  private start(): void {
-    const attempt: Attempt = { controller: new AbortController(), text: undefined };
+  private start(forced = false): void {
+    const attempt: Attempt = { controller: new AbortController(), forced, upTo: this.audio!.length, text: undefined };
     this.attempt = attempt;
-    this.early++;
+    if (!forced) this.early++;
     const last = this.o.transcribe(join(this.audio!), attempt.controller.signal);
     void Promise.all([...this.parts, last.catch(() => null)]).then((texts) => {
       if (this.attempt !== attempt) return;
       const known = texts.filter((t) => t !== null);
       attempt.text = known.length ? known.map((t) => t.trim()).filter(Boolean).join(" ") : null;
+      if (attempt.text) this.understood();
       this.check();
     });
   }
@@ -193,16 +332,25 @@ export class Ear {
   }
 
   private dropAttempt(): void {
+    if (this.attempt?.forced) return;
     this.attempt?.controller.abort();
     this.attempt = null;
   }
 
-  private end(text: string | null): void {
+  private understood(): void {
+    this.words = true;
+    this.probeAfter = PROBE_MS;
+  }
+
+  /** `upTo`: the sound goes on, and what came after this piece belongs to the next turn. */
+  private end(text: string | null, how: TurnEnd = "pause", upTo?: number): void {
+    const quietMs = this.silentMs;
+    if (upTo !== undefined) this.recent = this.audio!.slice(upTo);
     this.audio = null;
     this.attempt = null;
     this.parts = [];
     this.flags = [];
-    this.o.onEnd(text);
+    this.o.onEnd(text, how, quietMs);
   }
 }
 
