@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CALL_RATE, FRAME_SAMPLES } from "../../src/ai/audio.js";
 import { guard, TimeoutError, within } from "../../src/ai/flow.js";
-import type { AgentError, AgentSettings, AgentUser } from "../../src/ai/types.js";
+import { AgentError, type AgentSettings, type AgentUser } from "../../src/ai/types.js";
 import { type ThinkRequest, VoiceSession } from "../../src/ai/voice.js";
 
 const none: AgentSettings = {
@@ -20,6 +20,8 @@ class Call {
   thinks: ThinkRequest[] = [];
   spoken: string[] = [];
   heardNow: string | Error = "";
+  /** Requests to speech to text. */
+  asked = 0;
   answer: (r: ThinkRequest) => AsyncIterable<string> = async function* () { yield "Sure, I can do that."; };
   ttsFails = false;
   settings = { ...none, greeting: "Hello there." } as AgentSettings;
@@ -36,7 +38,7 @@ class Call {
         clear: async () => this.queue.splice(0).length,
         hangUp: () => { this.hungUp = true; this.session.stop(); },
       },
-      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { if (this.heardNow instanceof Error) throw this.heardNow; return this.heardNow; } } as never,
+      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { this.asked++; if (this.heardNow instanceof Error) throw this.heardNow; return this.heardNow; } } as never,
       tts: {
         kind: "byotalk-tts", name: "fake",
         speak: (r: { text: string }) => sing(this, r.text),
@@ -222,6 +224,28 @@ describe("voice session", () => {
     await c.run(3000);
     expect(c.lines.at(-1)).toBe("assistant: Please repeat.");
     expect(c.errors[0]!.code).toBe("stt_failed");
+    c.session.stop();
+  });
+
+  it.each([
+    ["the error", Object.assign(new Error("slow down"), { statusCode: 429 })],
+    ["its cause", new AgentError("stt_failed", "slow down", { cause: { status: 429 } })],
+  ])("asks speech to text once per turn after a rate limit on %s", async (_where, limited) => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    c.heardNow = limited;
+    await c.run(800, true);
+    await c.run(3000);
+    const before = c.asked;
+    c.heardNow = limited;
+    await c.run(800, true);
+    await c.run(3000);
+    expect(c.asked - before).toBe(1);
+    // Still without early requests, a turn that is understood gets its answer.
+    await c.say("Can you help me?");
+    await c.run(3000);
+    expect(c.lines).toContain("user: Can you help me?");
     c.session.stop();
   });
 

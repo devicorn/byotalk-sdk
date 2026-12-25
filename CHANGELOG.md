@@ -5,6 +5,7 @@
 ### Fixed
 
 - AI agents: a group whose only members are the agent and one person now works like a direct conversation. The agent answers every message, greets on calls and answers its calls without `calls.groups`. Before, it stayed silent on such calls until somebody said its name, which apps that make one group per topic hit on every call.
+- AI agents: when speech to text answers 429, the agent no longer asks again at once. For the next minute it sends one request per turn instead of also transcribing during pauses, so calls recover sooner on providers with low limits.
 
 ## 0.6.0
 

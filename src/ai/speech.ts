@@ -73,7 +73,7 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
       if (req.language) form.set("language", isoLanguage(req.language));
       for (const [k, v] of Object.entries(e.body ?? {})) form.set(k, typeof v === "string" ? v : JSON.stringify(v));
       const res = await fetch(endpointUrl(e, "/audio/transcriptions"), { method: "POST", headers: endpointHeaders(e), body: form, signal: req.signal });
-      if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey));
+      if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey), { cause: { status: res.status } });
       const r: unknown = await res.json();
       if (!isRecord(r) || typeof r.text !== "string") throw new AgentError("stt_failed", "The speech recognition endpoint returned no text");
       return r.text.trim();
