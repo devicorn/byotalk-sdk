@@ -7,16 +7,23 @@ import 'package:http/http.dart' as http;
 
 import 'util.dart';
 
+/// Called before expiry and after token_expired. It must create a new token on every call.
 typedef TokenProvider = Future<String> Function();
 
 class AuthManager {
   final TokenProvider? _provider;
+  final Duration _timeout;
   String? _token;
   DateTime? _expiresAt;
+
+  /// The last token the server refused.
+  String? _refused;
   Future<String>? _inflight;
 
   /// [source] is a token String or a [TokenProvider].
-  AuthManager(Object source) : _provider = source is TokenProvider ? source : null {
+  AuthManager(Object source, {Duration timeout = const Duration(seconds: 30)})
+      : _provider = source is TokenProvider ? source : null,
+        _timeout = timeout {
     if (source is String) {
       _set(source);
     } else if (source is! TokenProvider) {
@@ -45,6 +52,16 @@ class AuthManager {
     return refresh();
   }
 
+  /// The server refused this token: never send it again. A newer token that is already here stays.
+  void invalidate(String token) {
+    if (!canRefresh) return;
+    _refused = token;
+    if (_token == token) {
+      _token = null;
+      _expiresAt = null;
+    }
+  }
+
   /// Calls the provider once even if many callers ask at the same time.
   Future<String> refresh() {
     if (!canRefresh) {
@@ -52,11 +69,25 @@ class AuthManager {
           ChatException('token_expired', 'Token expired and no token provider was given', type: 'authentication'));
     }
     return _inflight ??= () async {
+      await null; // a provider that throws at once must not end this run before `_inflight` is set
       try {
-        final t = await _provider!();
+        final t = await _provider!().timeout(_timeout);
         if (t.isEmpty) throw ChatException('token_invalid', 'Token provider returned no token', type: 'authentication');
+        if (t == _refused) {
+          throw ChatException('token_invalid',
+              'Token provider returned the token that the server just refused. Create a new token on every call: do not cache it',
+              type: 'authentication');
+        }
         _set(t);
+        // Looks expired although it is new: the clock of this device is wrong. Use the token until the server refuses it.
+        final exp = _expiresAt;
+        if (exp != null && exp.difference(DateTime.now()) <= const Duration(seconds: 60)) _expiresAt = null;
         return t;
+      } on ChatException {
+        rethrow;
+      } catch (e) {
+        // Usually no network: temporary, callers may try again.
+        throw ChatException('token_provider', '$e', type: 'network');
       } finally {
         _inflight = null;
       }
@@ -110,7 +141,7 @@ class RestClient {
       final err = ChatException.fromBody(res.statusCode, parsed);
       if (err.code == 'token_expired' && !refreshed && auth.canRefresh) {
         refreshed = true;
-        await auth.refresh();
+        auth.invalidate(token); // the next round gets a new one
         attempt--;
         continue;
       }

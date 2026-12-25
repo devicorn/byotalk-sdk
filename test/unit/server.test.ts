@@ -34,6 +34,9 @@ describe("ChatServer", () => {
     expect(() => s.webhooks.verify(body.replace("1}", "2}"), headers)).toThrow(WebhookVerificationError);
     const old = ts - 600;
     expect(() => s.webhooks.verify(body, { ...headers, "webhook-timestamp": String(old), "webhook-signature": sign(old, body) })).toThrow(/tolerance/);
+    // Bytes from any runtime work, not only a Node Buffer. The parsed JSON gets a clear error.
+    expect(s.webhooks.verify(new TextEncoder().encode(body), headers).type).toBe("message.created");
+    expect(() => s.webhooks.verify(JSON.parse(body), headers)).toThrow(/raw request body/);
   });
 });
 

@@ -35,6 +35,9 @@ export class CallClient {
   private current: Call | null = null;
   /** Settles when no start() is in progress. */
   private starting: Promise<unknown> = Promise.resolve();
+  /** Goes up at every sign-out: a start() that still waits for the microphone must not ring as the next user. */
+  private session = 0;
+  private readonly unsubscribe: Unsubscribe[] = [];
 
   constructor(
     readonly chat: Chat,
@@ -43,16 +46,30 @@ export class CallClient {
     const WS = options.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
     if (!WS) throw new ChatError({ code: "invalid_request", type: "invalid_request", message: "No WebSocket implementation available; pass options.WebSocket" });
     this.WS = WS;
-    chat.transport.on("frame", (f: { t: string; d?: { call?: CallInfo } }) => {
+    const onFrame = (f: { t: string; d?: { call?: CallInfo } }) => {
       if (f.t === "call" && f.d?.call) this.onSnapshot(f.d.call);
-    });
+    };
     // After every (re)connect: pick up calls that started ringing while we were offline.
     // The chat socket also reconnects when the network changes (React Native has no "online" event).
-    chat.transport.on("hello", () => {
+    const onHello = () => {
       void this.refresh().catch(() => {});
       this.current?.networkChanged();
-    });
+    };
+    // chat.disconnect() hangs up: without the chat nothing could end the call, and the microphone would stay on.
+    const onClose = () => {
+      this.session++;
+      void this.current?.leave();
+    };
+    chat.closers.add(onClose);
+    this.unsubscribe.push(chat.transport.on("frame", onFrame), chat.transport.on("hello", onHello), () => chat.closers.delete(onClose));
     if (chat.transport.isOpen) void this.refresh().catch(() => {});
+  }
+
+  /** Hangs up the active call and stops listening. For a client you replace while the chat goes on; chat.disconnect() hangs up by itself. */
+  async dispose(): Promise<void> {
+    this.session++;
+    for (const off of this.unsubscribe.splice(0)) off();
+    await this.current?.leave();
   }
 
   /** Internal: the signed-in user id. */
@@ -86,9 +103,14 @@ export class CallClient {
   async start(conversationId: string, opts: { video?: boolean; metadata?: Record<string, unknown>; signal?: AbortSignal } = {}): Promise<Call> {
     if (opts.signal?.aborted) throw cancelled();
     const warnings: ChatError[] = [];
+    const session = this.session;
     const local = await abortable(this.acquire(!!opts.video, (e) => warnings.push(e)), opts.signal, stopTracks);
     // One at a time: a cancelled start hangs up before the next one, which could otherwise join the same call.
-    const turn = this.starting.then(() => this.ring(conversationId, opts, local, warnings));
+    const turn = this.starting.then(() => {
+      if (session === this.session) return this.ring(conversationId, opts, local, warnings);
+      stopTracks(local);
+      throw cancelled();
+    });
     this.starting = turn.catch(() => {});
     return turn;
   }

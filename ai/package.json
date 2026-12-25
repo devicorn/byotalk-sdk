@@ -1,0 +1,4 @@
+{
+  "main": "../dist/ai.cjs",
+  "types": "../dist/ai.d.ts"
+}

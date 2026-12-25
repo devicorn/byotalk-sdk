@@ -29,6 +29,9 @@ data class Hello(val sessionId: String, val userId: String, val heartbeatMs: Lon
 
 private const val LIVENESS_MS = 60_000L
 
+/** Longest wait for the handshake, and then for the hello. */
+private const val CONNECT_MS = 15_000L
+
 internal class Transport(
     private val realtimeUrl: String,
     private val env: String,
@@ -40,6 +43,7 @@ internal class Transport(
     var onHello: () -> Unit = {}
     var onFrame: (JsonObject) -> Unit = {}
     var onError: (ChatException) -> Unit = {}
+    var onState: (ConnectionState) -> Unit = {}
 
     private val _state = MutableStateFlow(ConnectionState.DISCONNECTED)
     val state: StateFlow<ConnectionState> = _state
@@ -56,10 +60,17 @@ internal class Transport(
     private var reconnectJob: Job? = null
     private var livenessJob: Job? = null
     private var lastFrameAt = 0L
+    /** The token of the current socket. */
+    private var token = ""
+    /** The server refused `token` and no new one is here yet. */
+    private var tokenRefused = false
+    /** The current token already replaced a refused one: a second refusal is final. */
     private var authRefreshed = false
+    private var warnedAt = 0L
 
     fun setState(s: ConnectionState) {
         _state.value = s
+        onState(s)
     }
 
     val isOpen get() = ws != null && hello != null
@@ -68,6 +79,8 @@ internal class Transport(
         if (wanted) return
         wanted = true
         attempt = 0
+        tokenRefused = false
+        authRefreshed = false
         scope.launch { open() }
     }
 
@@ -114,16 +127,23 @@ internal class Transport(
     }
 
     private suspend fun open() {
-        if (!wanted) return
+        if (!wanted || ws != null) return
         setState(if (attempt == 0 && state.value != ConnectionState.RECONNECTING) ConnectionState.CONNECTING else ConnectionState.RECONNECTING)
         val token = try {
             auth.get()
         } catch (e: ChatException) {
-            return fail(e)
-        } catch (e: Exception) {
-            return fail(ChatException("token_invalid", e.message ?: "Token provider failed", "authentication"))
+            if (!wanted || ws != null) return
+            if (e.type == "authentication") return fail(e)
+            // The provider could not reach its server: that is an outage like any other, not the end of the chat.
+            onError(e)
+            return scheduleReconnect()
         }
         if (!wanted || ws != null) return
+        this.token = token
+        if (tokenRefused) {
+            tokenRefused = false
+            authRefreshed = true
+        }
         val url = "${realtimeUrl.trimEnd('/')}/v1?env=${enc(env)}&sdk=${enc(sdk)}"
         val req = try {
             Request.Builder().url(url).header("Sec-WebSocket-Protocol", "chat.v1").build()
@@ -190,10 +210,15 @@ internal class Transport(
     }
 
     private suspend fun refreshToken() {
-        if (!auth.canRefresh) return
+        // Tokens that live 5 minutes or less make the server warn again right after each refresh: do not go round in circles.
+        // If the token does run out, the server closes with 4001 and the reconnect gets a new one.
+        if (!auth.canRefresh || System.currentTimeMillis() - warnedAt < 30_000) return
+        warnedAt = System.currentTimeMillis()
         try {
+            val w = ws
             val token = auth.refresh()
             request("token.refresh", buildJsonObject { put("token", token) })
+            if (w != null && ws === w) this.token = token // this socket lives on the new token now
         } catch (e: ChatException) {
             onError(e)
         }
@@ -210,15 +235,9 @@ internal class Transport(
             4001 -> {
                 // Token problem: refresh once through the provider, else give up.
                 if (auth.canRefresh && !authRefreshed) {
-                    authRefreshed = true
-                    scope.launch {
-                        try {
-                            auth.refresh()
-                            scheduleReconnect(0)
-                        } catch (e: Exception) {
-                            fail(e as? ChatException ?: err("token_invalid", "authentication"))
-                        }
-                    }
+                    auth.invalidate(token)
+                    tokenRefused = true
+                    scheduleReconnect(0) // open() gets the new token
                 } else fail(err("token_invalid", "authentication"))
             }
             4003 -> fail(err("forbidden", "permission"))
@@ -268,7 +287,7 @@ internal class Transport(
             while (isActive) {
                 delay(5_000)
                 val w = ws
-                if (w != null && System.currentTimeMillis() - lastFrameAt > LIVENESS_MS) {
+                if (w != null && System.currentTimeMillis() - lastFrameAt > if (hello == null) CONNECT_MS else LIVENESS_MS) {
                     dropSocket()
                     w.cancel()
                     scheduleReconnect()

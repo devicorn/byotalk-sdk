@@ -6,7 +6,7 @@ import { ChatError } from "./errors.js";
 import { memoryPersistence, safePersistence } from "./persistence.js";
 import { RestClient } from "./rest.js";
 import { Transport, type WebSocketCtor } from "./transport.js";
-import type { ConnectionState, ConversationSummary, Json, Message, Page, PersistenceAdapter, Presence, SearchHit, Unsubscribe, WireData, WireFrame } from "./types.js";
+import type { Attachment, ConnectionState, ConversationSummary, Json, Message, Page, PersistenceAdapter, Presence, SearchHit, Unsubscribe, WireData, WireFrame } from "./types.js";
 import { UnreadTracker, type PreviewMode, type UnreadConversation, type UnreadState } from "./unread.js";
 import { backoffDelay, callAll, Emitter, path } from "./util.js";
 import { Uploader } from "./uploader.js";
@@ -37,18 +37,26 @@ interface OutboxEntry {
   cid: string;
   payload: Json;
   createdAt: number;
+  /** The payload holds only attachment ids; these are kept to show the message after a restart. */
+  attachments?: Attachment[];
 }
 
 const OUTBOX_TTL_MS = 24 * 3600_000;
+/** After this many failed attempts a message no longer holds back the later ones of its conversation. */
+const HOLD_ATTEMPTS = 5;
 
-/** Pending sends keyed by clientMsgId; flushed after every hello; persisted when an adapter is given. */
+/**
+ * Pending sends keyed by clientMsgId; flushed after every hello; persisted when an adapter is given. Each conversation
+ * sends one message at a time, oldest first, so messages arrive in the order they were written.
+ */
 class Outbox {
   private entries = new Map<string, OutboxEntry>();
-  private waiters = new Map<string, { resolve: (m: Message) => void; reject: (e: ChatError) => void }>();
+  private waiters = new Map<string, { resolve: (m: Message) => void; reject: (e: ChatError) => void }[]>();
   private failedEntries = new Map<string, OutboxEntry>();
-  private flushing = false;
-  private inflight = new Set<string>();
+  /** The running send loop of each conversation. */
+  private pumps = new Map<string, Promise<void>>();
   private attempts = new Map<string, number>();
+  /** Messages waiting for their next attempt. */
   private resendTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private readonly chat: Chat) {}
@@ -56,9 +64,7 @@ class Outbox {
   enqueue(e: OutboxEntry): Promise<Message> {
     this.entries.set(e.clientMsgId, e);
     void this.persist();
-    const p = new Promise<Message>((resolve, reject) => this.waiters.set(e.clientMsgId, { resolve, reject }));
-    if (this.chat.transport.isOpen) void this.sendOne(e);
-    return p;
+    return this.start(e);
   }
 
   retry(clientMsgId: string): Promise<Message> {
@@ -70,9 +76,8 @@ class Outbox {
     }
     const e = this.entries.get(clientMsgId);
     if (!e) return Promise.reject(new ChatError({ code: "not_found", type: "not_found", message: "Message is not in the outbox" }));
-    const p = new Promise<Message>((resolve, reject) => this.waiters.set(clientMsgId, { resolve, reject }));
-    if (this.chat.transport.isOpen) void this.sendOne(e);
-    return p;
+    this.cancelResend(clientMsgId);
+    return this.start(e);
   }
 
   get size() {
@@ -80,87 +85,127 @@ class Outbox {
   }
 
   async flush() {
-    if (this.flushing) return;
-    this.flushing = true;
-    try {
-      for (const e of [...this.entries.values()].sort((a, b) => a.createdAt - b.createdAt)) {
-        if (!this.chat.transport.isOpen) break;
-        await this.sendOne(e);
-      }
-    } finally {
-      this.flushing = false;
+    for (const id of [...this.resendTimers.keys()]) this.cancelResend(id);
+    await Promise.all([...new Set([...this.entries.values()].map((e) => e.cid))].map((cid) => this.pump(cid)));
+  }
+
+  /** Shows the messages of an earlier session that are still waiting to be sent. */
+  restore(conv: Conversation) {
+    for (const e of [...this.entries.values()].sort((a, b) => a.createdAt - b.createdAt)) {
+      if (e.cid !== conv.id || conv.messages.getByClientId(e.clientMsgId)) continue;
+      conv.messages.addPending(this.toMessage(e, { id: null, seq: null, createdAt: new Date(e.createdAt).toISOString(), status: "sending" }));
     }
   }
 
-  private async sendOne(e: OutboxEntry) {
-    const conv = this.chat.cached(e.cid);
-    if (Date.now() - e.createdAt > OUTBOX_TTL_MS) {
-      return this.failed(e, new ChatError({ code: "expired", type: "invalid_request", message: "Message was not sent within 24 hours" }));
+  private toMessage(e: OutboxEntry, state: Pick<Message, "id" | "seq" | "createdAt" | "status">): Message {
+    return {
+      ...state,
+      conversationId: e.cid,
+      senderId: this.chat.userId ?? "",
+      clientMsgId: e.clientMsgId,
+      version: 1,
+      text: (e.payload.text as string) ?? null,
+      replyTo: (e.payload.replyTo as string) ?? null,
+      attachments: e.attachments ?? [],
+      metadata: (e.payload.metadata as Json) ?? {},
+      editedAt: null,
+      deletedAt: null,
+    };
+  }
+
+  private start(e: OutboxEntry): Promise<Message> {
+    const p = new Promise<Message>((resolve, reject) => this.waiters.set(e.clientMsgId, [...(this.waiters.get(e.clientMsgId) ?? []), { resolve, reject }]));
+    void this.pump(e.cid);
+    return p;
+  }
+
+  private takeWaiters(clientMsgId: string) {
+    const list = this.waiters.get(clientMsgId) ?? [];
+    this.waiters.delete(clientMsgId);
+    return list;
+  }
+
+  /** The oldest message to send now, or null: one that waits for its next attempt holds back the later ones. */
+  private next(cid: string): OutboxEntry | null {
+    for (const e of [...this.entries.values()].filter((x) => x.cid === cid).sort((a, b) => a.createdAt - b.createdAt)) {
+      if (!this.resendTimers.has(e.clientMsgId)) return e;
+      if ((this.attempts.get(e.clientMsgId) ?? 0) < HOLD_ATTEMPTS) return null;
     }
-    if (this.inflight.has(e.clientMsgId)) return;
-    this.inflight.add(e.clientMsgId);
+    return null;
+  }
+
+  private pump(cid: string): Promise<void> {
+    const running = this.pumps.get(cid);
+    if (running) return running;
+    if (!this.chat.transport.isOpen || !this.next(cid)) return Promise.resolve();
+    const run: { done?: Promise<void> } = {};
+    run.done = (async () => {
+      for (let e = this.next(cid); e && this.chat.transport.isOpen; e = this.next(cid)) if (!(await this.sendOne(e))) break;
+      // In the same tick as the last next(): a message added from here on starts a new loop.
+      if (this.pumps.get(cid) === run.done) this.pumps.delete(cid);
+    })();
+    this.pumps.set(cid, run.done);
+    return run.done;
+  }
+
+  /** False: stop the loop (the socket closed, or the outbox was cleared). */
+  private async sendOne(e: OutboxEntry): Promise<boolean> {
+    if (Date.now() - e.createdAt > OUTBOX_TTL_MS) {
+      this.failed(e, new ChatError({ code: "expired", type: "invalid_request", message: "Message was not sent within 24 hours" }));
+      return true;
+    }
     try {
       const ack = await this.chat.transport.request<{ clientMsgId: string; id: string; seq: number; createdAt: string }>("message.send", e.payload);
+      if (this.entries.get(e.clientMsgId) !== e) return false;
       this.attempts.delete(e.clientMsgId);
       this.entries.delete(e.clientMsgId);
       void this.persist();
+      const conv = this.chat.cached(e.cid);
       conv?.messages.reconcile(e.clientMsgId, ack);
-      const msg = conv?.messages.get(ack.id) ?? {
-        ...(e.payload as object),
-        id: ack.id,
-        seq: ack.seq,
-        createdAt: ack.createdAt,
-        conversationId: e.cid,
-        senderId: this.chat.userId ?? "",
-        clientMsgId: e.clientMsgId,
-        status: "sent" as const,
-        version: 1,
-        text: (e.payload.text as string) ?? null,
-        replyTo: (e.payload.replyTo as string) ?? null,
-        attachments: [],
-        metadata: (e.payload.metadata as Json) ?? {},
-        editedAt: null,
-        deletedAt: null,
-      };
-      this.waiters.get(e.clientMsgId)?.resolve(msg);
-      this.waiters.delete(e.clientMsgId);
+      const msg = conv?.messages.get(ack.id) ?? this.toMessage(e, { id: ack.id, seq: ack.seq, createdAt: ack.createdAt, status: "sent" });
+      for (const w of this.takeWaiters(e.clientMsgId)) w.resolve(msg);
+      return true;
     } catch (err) {
+      if (this.entries.get(e.clientMsgId) !== e) return false;
       const ce = err instanceof ChatError ? err : new ChatError({ code: "internal", message: String(err) });
-      // Retryable problems keep the message pending; it is resent after the next hello.
-      if (ce.retryable || ce.code === "network" || ce.code === "timeout") {
-        if (ce.code === "rate_limited" && ce.retryAfterMs) setTimeout(() => this.chat.transport.isOpen && void this.sendOne(e), ce.retryAfterMs);
-        // On a socket that stays open no hello comes to resend it: retry with backoff (same clientMsgId, the server dedupes).
-        else if (ce.code !== "network") this.scheduleResend(e);
-        return;
-      }
-      this.failed(e, ce);
-    } finally {
-      this.inflight.delete(e.clientMsgId);
+      if (ce.code === "network") return false; // resent after the next hello
+      // On a socket that stays open no hello comes to resend it: retry with backoff (same clientMsgId, the server dedupes).
+      if (ce.retryable || ce.code === "timeout") this.scheduleResend(e, ce.code === "rate_limited" ? ce.retryAfterMs : undefined);
+      else this.failed(e, ce);
+      return true;
     }
   }
 
-  private scheduleResend(e: OutboxEntry) {
-    if (this.resendTimers.has(e.clientMsgId)) return;
-    const attempt = this.attempts.get(e.clientMsgId) ?? 0;
-    this.attempts.set(e.clientMsgId, attempt + 1);
+  private scheduleResend(e: OutboxEntry, delayMs?: number) {
+    let delay = delayMs;
+    if (!delay) {
+      const attempt = this.attempts.get(e.clientMsgId) ?? 0;
+      this.attempts.set(e.clientMsgId, attempt + 1);
+      delay = backoffDelay(attempt, 1_000, 30_000);
+    }
     const timer = setTimeout(() => {
       this.resendTimers.delete(e.clientMsgId);
-      if (this.entries.has(e.clientMsgId) && this.chat.transport.isOpen) void this.sendOne(e);
-    }, backoffDelay(attempt, 1_000, 30_000));
+      void this.pump(e.cid);
+    }, delay);
     this.resendTimers.set(e.clientMsgId, timer);
+  }
+
+  private cancelResend(clientMsgId: string) {
+    clearTimeout(this.resendTimers.get(clientMsgId));
+    this.resendTimers.delete(clientMsgId);
   }
 
   private failed(e: OutboxEntry, err: ChatError) {
     this.attempts.delete(e.clientMsgId);
     this.entries.delete(e.clientMsgId);
     void this.persist();
+    this.failedEntries.set(e.clientMsgId, e); // retry() can resend it with the same clientMsgId
     const conv = this.chat.cached(e.cid);
     conv?.messages.markFailed(e.clientMsgId, err);
     const m = conv?.messages.getByClientId(e.clientMsgId);
+    const waiters = this.takeWaiters(e.clientMsgId);
     if (m) conv!.emitFailed(m);
-    this.waiters.get(e.clientMsgId)?.reject(err);
-    this.waiters.delete(e.clientMsgId);
-    this.failedEntries.set(e.clientMsgId, e); // retry() can resend it with the same clientMsgId
+    for (const w of waiters) w.reject(err);
   }
 
   async load() {
@@ -173,12 +218,12 @@ class Outbox {
     }
   }
 
-  /** Another user signed in: the old user's messages stay in persistence under the old user's key only. */
+  /** The user signed out or another one signed in: nothing written by the old user may be sent any more. */
   clear() {
     for (const t of this.resendTimers.values()) clearTimeout(t);
-    const err = new ChatError({ code: "signed_out", type: "authentication", message: "Another user signed in" });
-    const waiters = [...this.waiters.values()];
-    for (const m of [this.resendTimers, this.attempts, this.entries, this.failedEntries, this.waiters]) m.clear();
+    const err = new ChatError({ code: "signed_out", type: "authentication", message: "Signed out before the message was sent" });
+    const waiters = [...this.waiters.values()].flat();
+    for (const m of [this.resendTimers, this.attempts, this.entries, this.failedEntries, this.waiters, this.pumps]) m.clear();
     for (const w of waiters) w.reject(err);
   }
 
@@ -231,7 +276,7 @@ export class Chat {
   private presenceSeq = 0;
   private live = new Set<string>();
   private syncCursor: string | null = null;
-  private connectWaiters: { resolve: () => void; reject: (e: ChatError) => void }[] = [];
+  private connectWaiters: { resolve: () => void; reject: (e: ChatError) => void; promise?: Promise<void> }[] = [];
   private _userId: string | null = null;
   private readonly level: number;
   /** Internal: the one source of unread counts (docs/unread.md). */
@@ -246,6 +291,14 @@ export class Chat {
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private unreadLoad: Promise<void> | null = null;
   private summaryNotify = false;
+  private refreshing: Promise<void> | null = null;
+  private refreshNext: Promise<void> | null = null;
+  /** The last load of the list did not finish: the next sync loads it, even when no conversation changed. */
+  private listStale = false;
+  /** Follow-ups to requests that failed on a socket that stays open. */
+  private retries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Internal: run at the start of disconnect(), while the socket is still open. */
+  readonly closers = new Set<() => void>();
 
   constructor(opts: ChatOptions) {
     if (!opts?.env) throw new ChatError({ code: "invalid_request", type: "invalid_request", message: "env is required" });
@@ -284,13 +337,11 @@ export class Chat {
       this.scheduleSnapshot();
     });
 
-    this.transport.on("state", (s: ConnectionState) => {
-      this.emitter.emit("connection", s);
-      if (s === "failed") this.rejectConnect(new ChatError({ code: "failed", type: "authentication", message: "Connection failed" }));
-    });
+    this.transport.on("state", (s: ConnectionState) => this.emitter.emit("connection", s));
     this.transport.on("error", (e: ChatError) => {
       this.log(1, "error", e.code);
       this.emitter.emit("error", e);
+      // "failed" is always followed by its error: connect() must report the real reason.
       if (this.transport.state === "failed") this.rejectConnect(e);
     });
     this.transport.on("hello", () => void this.afterHello());
@@ -313,7 +364,10 @@ export class Chat {
   /** Resolves once connected (hello received and sync finished). */
   connect(): Promise<void> {
     if (this.transport.state === "connected") return Promise.resolve();
-    const p = new Promise<void>((resolve, reject) => this.connectWaiters.push({ resolve, reject }));
+    let waiter!: (typeof this.connectWaiters)[number];
+    const p = new Promise<void>((resolve, reject) => (waiter = { resolve, reject }));
+    waiter.promise = p;
+    this.connectWaiters.push(waiter);
     if (this.transport.state === "failed") this.transport.state = "disconnected";
     void this.loadUnread();
     this.transport.start();
@@ -323,12 +377,29 @@ export class Chat {
   /** Deletes what this user left in persistence (unsent messages, sync cursor, unread snapshot). Call on sign-out, before disconnect. */
   async clearLocalData(): Promise<void> {
     this.cancelSnapshot();
+    // In memory too: on the next sign-in with this client they would be sent as that user, or written back.
+    this.outbox.clear();
+    this.syncCursor = null;
     await Promise.all(["outbox", "cursor", "unread"].map((k) => this.persistence.delete(this.key(k))));
   }
 
+  /** Closes the connection and leaves an active call. A `connect()` that has not finished rejects with `disconnected`. */
   async disconnect(): Promise<void> {
+    for (const close of [...this.closers]) close();
+    this.suspend();
+    const err = new ChatError({ code: "disconnected", type: "network", message: "disconnect() was called before the connection was ready" });
+    for (const w of this.connectWaiters.splice(0)) {
+      w.promise?.catch(() => {}); // often nobody waits for it any more: not an unhandled rejection
+      w.reject(err);
+    }
+  }
+
+  /** Internal: closes the socket and keeps everything else, for an app in the background. `connect()` resumes. */
+  suspend() {
     this.receipts.flush();
     this.cancelSnapshot();
+    for (const t of this.retries.values()) clearTimeout(t);
+    this.retries.clear();
     if (this.baselineTimer) clearTimeout(this.baselineTimer); // wantBaseline stays set: the next hello does it
     this.baselineTimer = null;
     this.transport.stop();
@@ -368,6 +439,19 @@ export class Chat {
     if (level <= this.level) console.warn("[byotalk]", ...args);
   }
 
+  /** Tries again on the same connection; a new hello starts everything afresh. */
+  private retryLater(key: string, attempt: number, err: unknown, fn: () => void) {
+    if (err instanceof ChatError && !err.retryable && err.code !== "timeout" && err.code !== "network") return;
+    const hello = this.transport.hello;
+    if (!this.transport.isOpen) return;
+    clearTimeout(this.retries.get(key));
+    const timer = setTimeout(() => {
+      this.retries.delete(key);
+      if (this.transport.isOpen && this.transport.hello === hello) fn();
+    }, backoffDelay(attempt, 2_000, 60_000));
+    this.retries.set(key, timer);
+  }
+
   private rejectConnect(e: ChatError) {
     for (const w of this.connectWaiters.splice(0)) w.reject(e);
   }
@@ -397,21 +481,28 @@ export class Chat {
       this.syncCursor = await this.persistence.get(this.key("cursor"));
       await this.outbox.load();
       await this.outbox.persist(); // messages queued before the first hello had no user to be stored under
+      for (const conv of this.convs.values()) this.outbox.restore(conv);
     }
     await this.loadUnread();
     // Own read receipts sent while this socket was down are lost: a watched badge re-confirms after every reconnect.
     if (this.unreadWatched) this.wantBaseline = true;
+    // The socket may drop at any await: the reconnect's hello runs this again and resolves the waiters.
+    if (!this.transport.isOpen || this.transport.hello !== hello) return;
     this.transport.setState("syncing");
-    try {
-      await Promise.all([this.runSync(), this.outbox.flush(), this.rewatchPresence(), this.rejoinLive()]);
-    } catch (err) {
-      this.log(2, "sync failed", err instanceof ChatError ? err.code : String(err));
-      // The socket is up; serve live events and let the next hello retry the sync.
-    }
-    // The socket may have dropped while syncing: the reconnect's hello runs this again and resolves the waiters.
-    if (!this.transport.isOpen) return;
+    // A sync that fails is tried again; the socket is up and serves live events meanwhile.
+    await Promise.all([this.syncOrRetry(), this.outbox.flush(), this.rewatchPresence(), this.rejoinLive()]);
+    if (!this.transport.isOpen || this.transport.hello !== hello) return;
     this.transport.setState("connected");
     for (const w of this.connectWaiters.splice(0)) w.resolve();
+  }
+
+  private async syncOrRetry(attempt = 0): Promise<void> {
+    try {
+      await this.runSync();
+    } catch (err) {
+      this.log(2, "sync failed", err instanceof ChatError ? err.code : String(err));
+      this.retryLater("sync", attempt, err, () => void this.syncOrRetry(attempt + 1));
+    }
   }
 
   /** Syncs run one at a time so an older reply never lands after a newer one. `full` sends no cursor. */
@@ -442,8 +533,6 @@ export class Chat {
     if (r.fullReload) this.tracker.fullReload(rows);
     else for (const row of rows) this.tracker.syncRow(row);
     for (const c of r.conversations) {
-      const s = this.summaries.get(c.id);
-      if (s) this.summaries.set(c.id, { ...s, lastSeq: Math.max(s.lastSeq, c.lastSeq) });
       const conv = this.convs.get(c.id);
       if (conv && c.lastSeq > conv.lastSeq) await conv.catchUp().catch(() => {});
     }
@@ -462,7 +551,8 @@ export class Chat {
       if (conv) conv.markRemoved();
       else this.summaries.delete(id);
     }
-    if (r.fullReload || r.conversations.some((c) => !this.summaries.has(c.id))) await this.refreshSummaries().catch(() => {});
+    // A row carries no last message: a summary behind it is stale.
+    if (r.fullReload || this.listStale || r.conversations.some((c) => c.lastSeq > (this.summaries.get(c.id)?.lastSeq ?? -1))) await this.refreshOrRetry();
     else this.notifySummaries();
     this.syncCursor = r.cursor;
     await this.persistence.set(this.key("cursor"), r.cursor);
@@ -498,7 +588,7 @@ export class Chat {
         this.convs.get(f.d.cid)?.resync().catch(() => {}); // it retries by itself
         return;
       case "resync_hint":
-        void this.runSync().catch(() => {});
+        void this.syncOrRetry();
         return;
     }
   }
@@ -508,14 +598,26 @@ export class Chat {
     if (f.e === "member.removed" && f.d.userId === this._userId) {
       this.tracker.removed(f.cid);
       this.summaries.delete(f.cid);
+      if (this.refreshing) void this.refreshOrRetry(); // the list being fetched may still have it
       return this.notifySummaries();
     }
     if (!s) {
-      if (f.e === "conversation.created" || f.e === "message.new") void this.refreshSummaries().catch(() => {});
+      // A livestream you only watch is never in the list: its messages must not reload the list each time.
+      const watched = this.live.has(f.cid) || this.convs.get(f.cid)?.type === "livestream";
+      if (f.e === "conversation.created" || (f.e === "message.new" && !watched)) void this.refreshOrRetry();
       return;
     }
-    const next: ConversationSummary = { ...s, lastSeq: Math.max(s.lastSeq, f.seq), lastActivityAt: new Date().toISOString() };
-    if (f.e === "message.new") next.lastMessage = f.d.message;
+    const next: ConversationSummary = { ...s, lastSeq: Math.max(s.lastSeq, f.seq) };
+    const last = s.lastMessage;
+    // An event the summary already has (replayed, or older than a fetched list) must not bring back an old message.
+    if (f.e === "message.new" && f.seq > s.lastSeq) {
+      next.lastMessage = f.d.message;
+      next.lastActivityAt = f.d.message.createdAt ?? new Date().toISOString();
+    } else if (f.e === "message.updated" && last && f.d.message?.id === last.id) {
+      next.lastMessage = f.d.message;
+    } else if (f.e === "message.deleted" && last && f.d.id === last.id) {
+      next.lastMessage = { ...last, text: null, attachments: [], metadata: {}, deletedAt: f.d.deletedAt ?? new Date().toISOString() };
+    }
     if (f.e === "conversation.updated") {
       if (f.d.changes?.name !== undefined) next.name = f.d.changes.name;
       if (f.d.changes?.metadata !== undefined) next.metadata = f.d.changes.metadata;
@@ -620,13 +722,45 @@ export class Chat {
     });
   }
 
-  private async refreshSummaries() {
-    if (!this.summaryWatchers.size) return;
+  /** One request at a time; calls made meanwhile share one more after it. */
+  private refreshSummaries(): Promise<void> {
+    if (!this.summaryWatchers.size) return Promise.resolve();
+    if (this.refreshing) {
+      return (this.refreshNext ??= this.refreshing
+        .catch(() => {})
+        .then(() => {
+          this.refreshNext = null;
+          return this.refreshSummaries();
+        }));
+    }
+    return (this.refreshing = this.fetchSummaries().finally(() => (this.refreshing = null)));
+  }
+
+  private async refreshOrRetry(attempt = 0): Promise<void> {
+    try {
+      await this.refreshSummaries();
+    } catch (err) {
+      this.retryLater("summaries", attempt, err, () => void this.refreshOrRetry(attempt + 1));
+    }
+  }
+
+  private async fetchSummaries() {
+    const user = this._userId;
+    this.listStale = true;
     const page = await this.rest.request<Page<ConversationSummary>>("GET", "/v1/conversations", { query: { limit: 100 } });
+    if (user !== null && user !== this._userId) return; // the previous user's list
     this.trackSummaries(page.data);
+    const before = new Map(this.summaries);
     this.summaries.clear();
-    for (const s of page.data) this.summaries.set(s.id, s);
+    for (const s of page.data) this.putSummary(s, before.get(s.id));
+    this.listStale = false;
     this.notifySummaries();
+  }
+
+  /** Events that came while the request ran are newer than its answer. */
+  private putSummary(s: ConversationSummary, old: ConversationSummary | undefined) {
+    const newer = old && old.lastSeq > s.lastSeq;
+    this.summaries.set(s.id, newer ? { ...s, lastSeq: old.lastSeq, lastMessage: old.lastMessage, lastActivityAt: old.lastActivityAt } : s);
   }
 
   // ------------------------------------------------------------------ conversations
@@ -651,6 +785,7 @@ export class Chat {
       this.convs.set(c.id, conv);
       try {
         await conv.loadLatest();
+        this.outbox.restore(conv);
         if (c.lastReadSeq !== undefined) {
           const me = conv.members.find((m) => m.userId === this._userId);
           if (me) me.lastReadSeq = c.lastReadSeq;
@@ -691,7 +826,7 @@ export class Chat {
     list: async (opts: { limit?: number; cursor?: string } = {}): Promise<Page<ConversationSummary>> => {
       const page = await this.rest.request<Page<ConversationSummary>>("GET", "/v1/conversations", { query: { limit: opts.limit, cursor: opts.cursor } });
       this.trackSummaries(page.data);
-      for (const s of page.data) this.summaries.set(s.id, s);
+      for (const s of page.data) this.putSummary(s, this.summaries.get(s.id));
       const byId = this.tracker.get().byConversation;
       return { ...page, data: page.data.map((s) => this.withUnread(s, byId)) };
     },
@@ -718,8 +853,14 @@ export class Chat {
      */
     join: async (id: string): Promise<Conversation> => {
       const conv = await this.conversations.get(id);
+      const added = !this.live.has(id);
       this.live.add(id);
-      if (this.transport.isOpen) await this.transport.request("live.join", { cid: id });
+      try {
+        if (this.transport.isOpen) await this.transport.request("live.join", { cid: id });
+      } catch (err) {
+        if (added) this.live.delete(id); // the caller sees the failure: do not join behind their back later
+        throw err;
+      }
       return conv;
     },
     leave: async (id: string): Promise<void> => {
@@ -731,12 +872,17 @@ export class Chat {
   };
 
   private async rejoinLive() {
-    await Promise.all(
-      [...this.live].map(async (cid) => {
-        await this.transport.request("live.join", { cid }).catch(() => {});
-        await this.convs.get(cid)?.catchUp().catch(() => {});
-      }),
-    );
+    await Promise.all([...this.live].map((cid) => this.rejoin(cid)));
+  }
+
+  private async rejoin(cid: string, attempt = 0): Promise<void> {
+    if (!this.live.has(cid)) return;
+    try {
+      await this.transport.request("live.join", { cid });
+    } catch (err) {
+      this.retryLater(`live:${cid}`, attempt, err, () => void this.rejoin(cid, attempt + 1));
+    }
+    await this.convs.get(cid)?.catchUp().catch(() => {});
   }
 
   // ------------------------------------------------------------------ presence
@@ -754,14 +900,17 @@ export class Chat {
     },
   };
 
-  private async rewatchPresence(snapshotFor?: number) {
+  private async rewatchPresence(snapshotFor?: number, attempt = 0) {
     if (!this.transport.isOpen) return;
     const union = [...new Set([...this.presenceWatchers.values()].flatMap((w) => w.userIds))].slice(0, 200);
     if (!union.length && !snapshotFor) {
       await this.transport.request("presence.watch", { userIds: [] }).catch(() => {});
       return;
     }
-    const r = await this.transport.request<{ presence: Presence[] }>("presence.watch", { userIds: union }).catch(() => null);
+    const r = await this.transport.request<{ presence: Presence[] }>("presence.watch", { userIds: union }).catch((err: unknown) => {
+      this.retryLater("presence", attempt, err, () => void this.rewatchPresence(undefined, attempt + 1));
+      return null;
+    });
     if (!r) return;
     for (const [id, w] of this.presenceWatchers) {
       if (snapshotFor !== undefined && id !== snapshotFor) continue;

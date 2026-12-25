@@ -187,6 +187,7 @@ export class Conversation {
         ...(attachments.length ? { attachments } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       },
+      ...(pending.attachments.length ? { attachments: pending.attachments } : {}),
       createdAt: Date.now(),
     });
   }

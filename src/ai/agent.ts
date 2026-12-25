@@ -129,6 +129,8 @@ export class ByotalkAgent {
   private registeredAt = 0;
   private registering: Promise<unknown> | null = null;
   private stopping = false;
+  /** Ends a connect() that still waits for the server. */
+  private abortConnect: ((e: AgentError) => void) | null = null;
 
   constructor(private readonly o: AgentOptions) {
     const invalid = (message: string) => new AgentError("invalid_config", message);
@@ -199,6 +201,7 @@ export class ByotalkAgent {
     this.stopping = true;
     // Calls not answered yet go to another process.
     for (const c of this.ringing.values()) c.abort();
+    this.abortConnect?.(this.stopped());
     await this.starting?.catch(() => {});
     let timer!: ReturnType<typeof setTimeout>;
     const late = new Promise<void>((r) => (timer = setTimeout(r, graceMs)));
@@ -241,16 +244,19 @@ export class ByotalkAgent {
 
   private async connect(): Promise<void> {
     const { server, userId } = this.o;
-    if (this.stopping) throw new AgentError("invalid_config", "This agent was stopped. Create a new one");
+    if (this.stopping) throw this.stopped();
     if (!this.WS) throw new AgentError("invalid_config", "This runtime has no WebSocket. Use Node.js 22 or newer, or pass `WebSocket`");
     await this.ensureUser();
+    if (this.stopping) throw this.stopped();
     const { env } = await this.register();
+    if (this.stopping) throw this.stopped();
     const auth = this.auth;
     this.rest = new RestClient(server.baseUrl, env, auth);
     const transport = new Transport({ realtimeUrl: this.o.realtimeUrl ?? REALTIME, env, sdk: `byotalk-ai/${SDK_VERSION}`, auth, WebSocket: this.WS });
     this.transport = transport;
     transport.on("frame", (f: { t: string; e?: string; cid?: string; d?: Record<string, unknown> }) => this.onFrame(f));
     await new Promise<void>((resolve, reject) => {
+      this.abortConnect = reject;
       transport.on("hello", () => {
         this.wasOpen = true;
         resolve();
@@ -263,13 +269,18 @@ export class ByotalkAgent {
         else reject(e);
       });
       transport.start();
-    });
+    }).finally(() => (this.abortConnect = null));
+    if (this.stopping) throw this.stopped();
     this.heartbeat = setInterval(() => {
       if (!transport.isOpen) return;
       void this.register().catch((e: unknown) => this.report(new AgentError("internal", "The agent could not report that it is online", { cause: e })));
       // Picks up what another process left behind when it died.
       void this.catchUp();
     }, HEARTBEAT_MS);
+  }
+
+  private stopped() {
+    return new AgentError("invalid_config", "This agent was stopped. Create a new one");
   }
 
   private disconnect(): void {

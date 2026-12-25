@@ -170,7 +170,7 @@ export class ChatServer {
      * Verifies a Standard Webhooks signature against the RAW body and returns the parsed event.
      * Throws WebhookVerificationError on a bad signature or a timestamp more than 5 minutes off.
      */
-    verify: <T = Record<string, unknown>>(rawBody: string | Buffer, headers: Record<string, string | string[] | undefined> | Headers, secret?: string): WebhookEvent<T> => {
+    verify: <T = Record<string, unknown>>(rawBody: string | Uint8Array, headers: Record<string, string | string[] | undefined> | Headers, secret?: string): WebhookEvent<T> => {
       const key = secret ?? this.webhookSecret;
       if (!key) throw new WebhookVerificationError("No webhook secret configured");
       const h = (name: string) => {
@@ -183,7 +183,10 @@ export class ChatServer {
       if (!id || !ts || !sigs) throw new WebhookVerificationError("Missing webhook headers");
       // Written so that a timestamp that is not a number fails too.
       if (!(Math.abs(Date.now() / 1000 - Number(ts)) <= 300)) throw new WebhookVerificationError("Timestamp outside the 5 minute tolerance");
-      const body = typeof rawBody === "string" ? rawBody : rawBody.toString("utf8");
+      if (typeof rawBody !== "string" && !(rawBody instanceof Uint8Array)) {
+        throw new WebhookVerificationError("Pass the raw request body as a string or bytes, not the parsed JSON");
+      }
+      const body = typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8");
       const expected = createHmac("sha256", Buffer.from(key.replace(/^whsec_/, ""), "base64")).update(`${id}.${ts}.${body}`).digest();
       const ok = sigs.split(" ").some((s) => {
         const [version, value] = s.split(",");

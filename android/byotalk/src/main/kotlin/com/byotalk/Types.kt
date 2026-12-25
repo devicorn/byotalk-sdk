@@ -133,6 +133,9 @@ class ChatException(
     val status: Int? = null,
 ) : Exception(message) {
     val retryable: Boolean get() = code in RETRYABLE || (status != null && status >= 500)
+
+    /** Worth another try: a retryable error, a timeout or a lost connection. A refusal is not. */
+    internal val temporary: Boolean get() = retryable || code == "timeout" || code == "network"
     override fun toString() = "ChatException($code: $message${requestId?.let { ", requestId=$it" } ?: ""})"
 }
 

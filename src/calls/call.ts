@@ -64,6 +64,7 @@ export class Call {
   /** The media session is set up; before that, connect() itself reports a lost socket. */
   private opened = false;
   private leaving: Promise<void> | undefined;
+  private accepting: Promise<void> | undefined;
   private giveUpTimer: ReturnType<typeof setTimeout> | null = null;
   private restarting = new Set<string>();
   private watched = new WeakSet<MediaStreamTrack>();
@@ -188,12 +189,19 @@ export class Call {
   // ------------------------------------------------------------------ user actions
 
   /** Answers an incoming call (asks for the microphone, and the camera for video calls unless video: false). */
-  async accept(opts: { video?: boolean } = {}): Promise<void> {
+  accept(opts: { video?: boolean } = {}): Promise<void> {
+    // A second tap on the answer button gets the same answer, not an error or a second join.
+    this.accepting ??= this.answer(opts).finally(() => (this.accepting = undefined));
+    return this.accepting;
+  }
+
+  private async answer(opts: { video?: boolean }): Promise<void> {
     if (this.state !== "incoming") throw new ChatError({ code: "invalid_request", type: "invalid_request", message: `Cannot accept a call in state ${this.state}` });
-    await this.client.takeOver(this);
     this.setState("connecting");
     let joined = false;
     try {
+      await this.client.takeOver(this);
+      if (this.hasEnded()) throw callEnded(); // hung up while the previous call was ending
       this.local = await this.client.acquire(opts.video ?? this.kind === "video", (e) => this.warn(e));
       if (this.hasEnded()) throw callEnded(); // hung up while the permission prompt was open
       const { call, media } = await this.client.rpc<{ call: CallInfo; media: MediaGrant }>("call.join", path`/v1/calls/${this.id}/join`, { callId: this.id });
@@ -231,7 +239,8 @@ export class Call {
       this.emitter.emit("updated", this.info);
     } catch (err) {
       // The media server frees the seat after its reconnect grace even if this request is lost.
-      if (!(err instanceof ChatError && err.code === "call_ended")) this.emitter.emit("error", err);
+      const expected = err instanceof ChatError && (err.code === "call_ended" || (err.code === "network" && this.client.chat.transport.state === "disconnected"));
+      if (!expected) this.emitter.emit("error", err);
     }
   }
 

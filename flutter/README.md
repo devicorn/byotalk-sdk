@@ -8,7 +8,7 @@ Once published to pub.dev:
 
 ```yaml
 dependencies:
-  byotalk: ^0.1.0
+  byotalk: ^0.2.0
 ```
 
 Until then, use a path (or git) dependency:

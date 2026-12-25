@@ -37,6 +37,11 @@ class Conversation {
   List<(int, String, Json)> _held = [];
   Future<void>? _catchingUp;
   int _gapFailures = 0;
+  Timer? _catchUpTimer;
+  bool _closed = false;
+
+  /// Events are known to be missing: a retry is planned, or the sync after the next hello does it (internal).
+  bool behind = false;
 
   Conversation(this._chat, Json c)
       : id = c['id'] as String,
@@ -220,7 +225,7 @@ class Conversation {
     if (seq <= lastSeq) return; // duplicate
     if (_catchingUp != null || seq > lastSeq + 1) {
       _held.add((seq, e, d));
-      if (_catchingUp == null) catchUp().catchError((_) {});
+      if (_catchingUp == null && _catchUpTimer == null) catchUp().catchError((_) {});
       return;
     }
     _apply(seq, e, d);
@@ -265,7 +270,7 @@ class Conversation {
       case 'conversation.updated':
         final changes = d['changes'] as Map? ?? const {};
         if (changes.containsKey('name')) name = changes['name'] as String?;
-        if (changes['metadata'] is Map) metadata = Json.from(changes['metadata'] as Map);
+        if (changes.containsKey('metadata')) metadata = Json.from(changes['metadata'] as Map? ?? const {});
         _events.add(const ConversationUpdated());
     }
   }
@@ -273,45 +278,94 @@ class Conversation {
   /// Fetches events after lastSeq (and applies held live events); resync_required → reload the latest page.
   Future<void> catchUp() => _catchingUp ??= () async {
         try {
-          for (;;) {
-            final before = lastSeq;
-            final page =
-                await _chat.rest.request('GET', '$_path/events', query: {'after': lastSeq, 'limit': 200}) as Map;
-            for (final raw in page['data'] as List) {
-              final ev = Json.from(raw as Map);
-              final seq = (ev.remove('seq') as num).toInt();
-              final type = ev.remove('type') as String;
-              if (seq == lastSeq + 1) _apply(seq, type, ev);
-            }
-            if (page['hasMore'] != true || lastSeq == before) break; // no progress: never spin
-          }
-          _gapFailures = 0;
+          await _fetchMissedEvents();
+          behind = _drain();
         } catch (err) {
-          if (err is ChatException && err.code == 'resync_required' || ++_gapFailures >= 3) {
-            await resync();
-          } else {
-            rethrow;
+          behind = true;
+          if (err is ChatException && !err.temporary) {
+            // Refused (removed, or deleted): asking again cannot help.
+            _held = [];
+            _gapFailures = 0;
+            behind = false;
           }
+          rethrow;
         } finally {
           _catchingUp = null;
-        }
-        final held = _held..sort((a, b) => a.$1.compareTo(b.$1));
-        _held = [];
-        for (final h in held) {
-          applyEvent(h.$1, h.$2, h.$3);
+          if (behind) _scheduleCatchUp();
         }
       }();
 
+  Future<void> _fetchMissedEvents() async {
+    try {
+      for (;;) {
+        final before = lastSeq;
+        final page = await _chat.rest.request('GET', '$_path/events', query: {'after': lastSeq, 'limit': 200}) as Map;
+        for (final raw in page['data'] as List) {
+          final ev = Json.from(raw as Map);
+          final seq = (ev.remove('seq') as num).toInt();
+          final type = ev.remove('type') as String;
+          if (seq == lastSeq + 1) _apply(seq, type, ev);
+        }
+        if (page['hasMore'] != true || lastSeq == before) break; // no progress: never spin
+      }
+    } on ChatException catch (err) {
+      if (err.code == 'resync_required') return resync();
+      if (!err.temporary) rethrow;
+      if (++_gapFailures < 3) rethrow;
+      await resync();
+    }
+  }
+
+  /// Applies held live events that now fit; true when a gap is still open.
+  bool _drain() {
+    final waiting = _held..sort((a, b) => a.$1.compareTo(b.$1));
+    _held = [];
+    for (final h in waiting) {
+      if (h.$1 == lastSeq + 1) {
+        _apply(h.$1, h.$2, h.$3);
+      } else if (h.$1 > lastSeq + 1) {
+        _held.add(h);
+      }
+    }
+    if (_held.isEmpty) {
+      _gapFailures = 0;
+      return false;
+    }
+    _gapFailures++;
+    return true;
+  }
+
+  void _scheduleCatchUp() {
+    if (_catchUpTimer != null || _closed) return;
+    _catchUpTimer = Timer(Duration(milliseconds: backoffDelay(_gapFailures, base: 500, cap: 15000)), () {
+      _catchUpTimer = null;
+      // Offline: the sync after the next hello sees `behind`.
+      if (_chat.transport.isOpen && !_closed) catchUp().catchError((_) {});
+    });
+  }
+
+  /// No longer in use (removed, or another user signed in): stop asking for events (internal).
+  void close() {
+    _closed = true;
+    behind = false;
+    _catchUpTimer?.cancel();
+    _catchUpTimer = null;
+    _held = [];
+  }
+
   /// resync_required: drop the window, reload the latest page, continue from the server's lastSeq.
   Future<void> resync() async {
+    // Both requests first: when one fails, the messages on screen stay.
     final c = await _chat.rest.request('GET', _path) as Map;
+    final page = await _chat.rest.request('GET', '$_path/messages', query: {'limit': 50}) as Map;
     messages.clear();
     lastSeq = (c['lastSeq'] as num).toInt();
     final known = {for (final m in members) m.userId: m};
     members = [
       for (final m in (c['members'] as List? ?? const [])) known[(m as Map)['userId']] ?? Member.fromJson(Json.from(m))
     ];
-    await loadLatest();
+    messages.upsertMany(_parse(page['data']));
+    hasOlder = page['hasMore'] == true;
     _held = _held.where((h) => h.$1 > lastSeq).toList();
     _gapFailures = 0;
     // Events between the old and the new lastSeq were skipped: their messages were never counted.
@@ -351,6 +405,7 @@ class Conversation {
   void emitFailed(Message m) => _events.add(MessageFailed(m));
 
   void markRemoved() {
+    close();
     if (removed) return;
     removed = true;
     _events.add(const ConversationRemoved());

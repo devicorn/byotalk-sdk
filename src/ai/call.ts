@@ -96,6 +96,7 @@ export class CallLink {
   async start(): Promise<void> {
     try {
       const opus = await loadOpus();
+      if (this.over) return;
       this.encoder = opus.encoder();
       this.newDecoder = opus.decoder;
       await this.connect();

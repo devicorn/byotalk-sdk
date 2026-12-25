@@ -82,13 +82,12 @@ public final class ByoTalkChat {
         self.persistence = persistence
 
         transport.onState = { [weak self] s in
-            guard let self else { return }
-            self.states.yield(s)
-            if s == .failed { self.rejectConnect(ChatError(code: "failed", type: "authentication", message: "Connection failed")) }
+            self?.states.yield(s)
         }
         transport.onError = { [weak self] e in
             guard let self else { return }
             self.errorStream.yield(e)
+            // `failed` is always followed by its error: connect() must report the real reason.
             if self.transport.state == .failed { self.rejectConnect(e) }
         }
         transport.onHello = { [weak self] in
@@ -123,7 +122,6 @@ public final class ByoTalkChat {
         }
     }
 
-    /// Deletes what this user left in persistence (unsent messages, sync cursor). Call on sign-out, before disconnect.
     /// Unread counts across all conversations. Use `unread.totalUnmuted` for a badge. Starts a full sync on first use.
     public var unread: UnreadState {
         wantUnread()
@@ -140,11 +138,15 @@ public final class ByoTalkChat {
         if unreadWanted { return }
         unreadWanted = true
         unreadUnsub = tracker.subscribe { [weak self] s in self?.unreadWatchers.yield(s) }
-        if transport.isOpen { Task { try? await runSync(full: true) } }
+        if transport.isOpen { Task { await syncOrRetry(full: true) } }
     }
 
+    /// Deletes what this user left behind (unsent messages, sync cursor, counts). Call on sign-out, before disconnect.
     public func clearLocalData() async {
         tracker.clear()
+        outbox.clear()
+        syncCursor = nil
+        await outbox.settled()
         for k in ["outbox", "cursor"] { await persistence.delete(key(k)) }
     }
 
@@ -153,7 +155,9 @@ public final class ByoTalkChat {
         receipts.flush()
         tracker.markStale()
         transport.stop()
-        rejectConnect(ChatError.network("Disconnected"))
+        for t in retries.values { t.cancel() }
+        retries = [:]
+        rejectConnect(ChatError(code: "disconnected", type: "network", message: "disconnect() was called before the connection was ready"))
     }
 
     /// Reconnect now (the SDK already does this on network return and app foreground).
@@ -170,40 +174,74 @@ public final class ByoTalkChat {
     // MARK: sync after hello (docs/08 §7.2)
 
     private func afterHello() async {
-        guard let hello = transport.hello else { return }
+        guard let hello = transport.hello, let socket = transport.ws else { return }
+        /// False once this socket closed or another one replaced it: its work must not touch the new session.
+        func current() -> Bool { transport.isOpen && transport.ws === socket }
         let firstUser = userId != hello.userId
         if let prev = userId, prev != hello.userId {
-            // Another user on the same client: drop the previous user's counts and previews, then a full sync.
+            // Another user on the same client: nothing of the previous one may show or be sent, then a full sync.
             tracker.clear()
             wantBaseline = true
+            syncCursor = nil
+            outbox.clear()
+            for conv in convs.values { conv.close() }
+            convs = [:]
+            loading = [:]
+            summaries = [:]
+            notifySummaries()
         }
         userId = hello.userId
         if firstUser || syncCursor == nil {
-            syncCursor = await persistence.get(key("cursor"))
+            let cursor = await persistence.get(key("cursor"))
+            guard current() else { return }
+            syncCursor = cursor
             await outbox.load()
+            guard current() else { return }
+            outbox.persist() // messages written before the first hello had no user to be stored under
+            for conv in convs.values { outbox.restore(conv) }
         }
         transport.setState(.syncing)
-        async let synced: Void = runSync(full: unreadWanted)
+        // A failed sync still leaves the socket up: live events are served while it is tried again.
+        async let synced: Void = syncOrRetry(full: unreadWanted)
         async let flushed: Void = outbox.flush()
         async let watched: Void = rewatchPresence()
-        // A failed sync still leaves the socket up: serve live events and let the next hello retry.
-        try? await synced
-        await flushed
-        await watched
-        guard transport.isOpen else { return }
+        _ = await (synced, flushed, watched)
+        guard current() else { return }
         transport.setState(.connected)
         let waiters = connectWaiters
         connectWaiters = []
         for w in waiters { w.resume() }
     }
 
+    private func syncOrRetry(full: Bool = false, attempt: Int = 0) async {
+        do {
+            try await runSync(full: full)
+        } catch {
+            retryLater("sync", attempt, error) { [weak self] in await self?.syncOrRetry(full: full, attempt: attempt + 1) }
+        }
+    }
+
+    /// Runs `work` again after a delay, only while the same connection is still open (a new hello starts over anyway).
+    private func retryLater(_ name: String, _ attempt: Int, _ error: Error, _ work: @escaping @MainActor () async -> Void) {
+        if let e = error as? ChatError, !e.retryable, !["timeout", "network"].contains(e.code) { return }
+        guard transport.isOpen, let socket = transport.ws else { return }
+        retries[name]?.cancel()
+        retries[name] = Task { [weak self] in
+            await sleep(ms: Int(backoffDelay(attempt, base: 2_000, cap: 60_000)))
+            guard !Task.isCancelled, let self else { return }
+            self.retries[name] = nil
+            if self.transport.isOpen, self.transport.ws === socket { await work() }
+        }
+    }
+
     /// Internal: counts may be missing events (a conversation resync jumped ahead): ask for a full sync.
     func scheduleBaseline() {
         wantBaseline = true
         guard transport.isOpen else { return } // the next hello's sync is the full one
-        Task { try? await runSync() }
+        Task { await syncOrRetry() }
     }
 
+    private var retries: [String: Task<Void, Never>] = [:]
     private var syncTail: Task<Void, Never>?
 
     /// Syncs run one at a time so an older reply never lands after a newer one.
@@ -222,24 +260,38 @@ public final class ByoTalkChat {
         wantBaseline = false
         let cursor: JSON = full ? .null : (syncCursor.map { .string($0) } ?? .null)
         let r: SyncResult
+        let user = userId
+        let known = Set(convs.keys).union(summaries.keys) // not the ones that arrive while we wait
         do {
             r = try await transport.request("sync", ["cursor": cursor], timeoutMs: 10_000).decode(SyncResult.self)
         } catch {
             if full { wantBaseline = true }
             throw error
         }
+        guard user == userId else { return } // the previous user's answer
         let rows = r.conversations.map { UnreadSyncRow(id: $0.id, lastSeq: $0.lastSeq, unreadCount: $0.unreadCount, lastReadSeq: $0.lastReadSeq, muted: $0.muted, lastMessage: nil) }
         if r.fullReload { tracker.fullReload(rows) } else { for row in rows { tracker.syncRow(row) } }
-        for id in r.removed { tracker.removed(id) }
-        for c in r.conversations {
-            summaries[c.id]?.lastSeq = c.lastSeq
-            summaries[c.id]?.unreadCount = c.unreadCount
-            if let conv = convs[c.id] {
-                if c.lastSeq > conv.lastSeq { try? await conv.catchUp() }
-            }
+        // Lists are only refreshed when something in them is older than the server's answer.
+        let stale = r.fullReload || listStale || r.conversations.contains { c in summaries[c.id].map { c.lastSeq > $0.lastSeq } ?? true }
+        // Gone first: a slow catch-up must not keep a removed conversation on screen.
+        var gone = r.removed
+        if r.fullReload {
+            // The full list has every conversation of this user: one that is missing was left while offline.
+            // Livestreams can be watched without membership, so a missing one proves nothing.
+            gone += known.subtracting(r.conversations.map(\.id)).filter { (convs[$0]?.type ?? summaries[$0]?.type) != "livestream" }
         }
-        for id in r.removed { convs[id]?.markRemoved() }
-        if r.fullReload || r.conversations.contains(where: { summaries[$0.id] == nil }) { try? await refreshSummaries() } else { notifySummaries() }
+        for id in gone {
+            tracker.removed(id)
+            summaries[id] = nil
+            convs[id]?.markRemoved()
+        }
+        for c in r.conversations {
+            summaries[c.id]?.unreadCount = c.unreadCount
+            if let conv = convs[c.id], c.lastSeq > conv.lastSeq { try? await conv.catchUp() }
+        }
+        for conv in Array(convs.values) where conv.behind { try? await conv.catchUp() }
+        guard user == userId else { return }
+        if stale { refreshOrRetry() } else { notifySummaries() }
         syncCursor = r.cursor
         await persistence.set(key("cursor"), r.cursor)
     }
@@ -270,7 +322,7 @@ public final class ByoTalkChat {
         case "resync_required":
             if let cid = d["cid"]?.string, let conv = convs[cid] { Task { try? await conv.resync() } }
         case "resync_hint":
-            Task { try? await runSync() }
+            Task { await syncOrRetry() }
         default:
             return
         }
@@ -294,17 +346,28 @@ public final class ByoTalkChat {
     private func updateSummary(_ e: String, _ cid: String, _ seq: Int, _ d: JSON) {
         if e == "member.removed" && d["userId"]?.string == userId {
             summaries[cid] = nil
+            if refreshing != nil { refreshAgain = true } // its answer may still list this conversation
             return notifySummaries()
         }
         guard var next = summaries[cid] else {
-            if e == "conversation.created" || e == "message.new" { Task { try? await refreshSummaries() } }
+            if e == "conversation.created" || e == "message.new" { refreshOrRetry() }
             return
         }
+        let newer = seq > next.lastSeq // a replay after a reconnect is not new activity
         next.lastSeq = max(next.lastSeq, seq)
-        next.lastActivityAt = Date()
-        if e == "message.new", let m = try? d["message"]?.decode(Message.self) {
+        if e == "message.new", newer, let m = try? d["message"]?.decode(Message.self) {
             next.lastMessage = m
+            next.lastActivityAt = m.createdAt
             if m.senderId != userId { next.unreadCount = min(99, next.unreadCount + 1) }
+        }
+        if e == "message.updated", let m = try? d["message"]?.decode(Message.self), m.id != nil, m.id == next.lastMessage?.id {
+            next.lastMessage = m
+        }
+        if e == "message.deleted", let id = d["id"]?.string, id == next.lastMessage?.id {
+            next.lastMessage?.text = nil
+            next.lastMessage?.attachments = []
+            next.lastMessage?.metadata = [:]
+            next.lastMessage?.deletedAt = Date()
         }
         if e == "conversation.updated" {
             if let n = d["changes"]?["name"] { next.name = n.string }
@@ -328,11 +391,61 @@ public final class ByoTalkChat {
         summaryWatchers.yield(summaries.values.sorted { $0.lastActivityAt > $1.lastActivityAt })
     }
 
+    private var refreshing: Task<Void, Error>?
+    private var refreshAgain = false
+    /// The last load of the list did not finish: the next sync loads it, even when no conversation changed.
+    private var listStale = false
+
+    /// One request at a time; a call during one makes it run once more.
     private func refreshSummaries() async throws {
         if summaryWatchers.isEmpty { return }
-        let page: Page<ConversationSummary> = try await rest.request("GET", "/v1/conversations", query: ["limit": "100"])
-        summaries = Dictionary(page.data.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
-        notifySummaries()
+        if let refreshing {
+            refreshAgain = true
+            return try await refreshing.value
+        }
+        let task = Task {
+            defer { refreshing = nil }
+            repeat {
+                refreshAgain = false
+                listStale = true
+                let user = userId
+                let page: Page<ConversationSummary> = try await rest.request("GET", "/v1/conversations", query: ["limit": "100"])
+                if user != nil, user != userId { // the previous user's list
+                    refreshAgain = true
+                    continue
+                }
+                let before = summaries
+                summaries = [:]
+                for s in page.data { putSummary(s, before[s.id]) }
+                listStale = false
+                notifySummaries()
+            } while refreshAgain
+        }
+        refreshing = task
+        try await task.value
+    }
+
+    private func refreshOrRetry(attempt: Int = 0) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.refreshSummaries()
+            } catch {
+                self.retryLater("summaries", attempt, error) { [weak self] in self?.refreshOrRetry(attempt: attempt + 1) }
+            }
+        }
+    }
+
+    /// Events that came while the request ran are newer than its answer.
+    private func putSummary(_ s: ConversationSummary, _ old: ConversationSummary?) {
+        var next = s
+        if let old, old.lastSeq > s.lastSeq {
+            next.lastSeq = old.lastSeq
+            next.lastMessage = old.lastMessage
+            next.lastActivityAt = old.lastActivityAt
+            next.unreadCount = old.unreadCount
+        }
+        summaries[s.id] = next
     }
 
     // MARK: conversations
@@ -354,23 +467,28 @@ public final class ByoTalkChat {
     }
 
     fileprivate func materialize(_ c: ServerConversation) async throws -> Conversation {
+        if let inflight = loading[c.id] { return try await inflight.value } // still loading its first page
         if let existing = convs[c.id] { return existing }
-        if let inflight = loading[c.id] { return try await inflight.value }
+        let user = userId
+        let conv = Conversation(chat: self, c)
+        convs[c.id] = conv
         let task = Task<Conversation, Error> {
-            let conv = Conversation(chat: self, c)
-            convs[c.id] = conv
-            defer { loading[c.id] = nil }
+            defer { if convs[c.id] == nil || convs[c.id] === conv { loading[c.id] = nil } }
             do {
                 try await conv.loadLatest()
+                outbox.restore(conv)
                 let members: MembersPage = try await rest.request("GET", "/v1/conversations/\(try seg(c.id))/members")
                 conv.members = members.data
                 if let lastReadSeq = c.lastReadSeq, let me = conv.members.firstIndex(where: { $0.userId == userId }) {
                     conv.members[me].lastReadSeq = max(conv.members[me].lastReadSeq ?? 0, lastReadSeq)
                 }
                 if transport.isOpen { try? await conv.catchUp() }
+                if let user, user != userId {
+                    throw ChatError(code: "signed_out", type: "authentication", message: "Another user signed in while the conversation was loading")
+                }
                 return conv
             } catch {
-                convs[c.id] = nil
+                if convs[c.id] === conv { convs[c.id] = nil }
                 throw error
             }
         }
@@ -401,6 +519,7 @@ public final class ByoTalkChat {
         }
 
         public func get(_ id: String) async throws -> Conversation {
+            if let inflight = chat.loading[id] { return try await inflight.value }
             if let hit = chat.convs[id] { return hit }
             let c: ServerConversation = try await chat.rest.request("GET", "/v1/conversations/\(try seg(id))")
             return try await chat.materialize(c)
@@ -410,7 +529,7 @@ public final class ByoTalkChat {
         public func list(limit: Int? = nil, cursor: String? = nil) async throws -> Page<ConversationSummary> {
             let page: Page<ConversationSummary> = try await chat.rest.request("GET", "/v1/conversations",
                                                                               query: ["limit": limit.map(String.init), "cursor": cursor])
-            for s in page.data { chat.summaries[s.id] = s }
+            for s in page.data { chat.putSummary(s, chat.summaries[s.id]) }
             return page
         }
 
@@ -418,7 +537,12 @@ public final class ByoTalkChat {
         public func watch() -> AsyncStream<[ConversationSummary]> {
             let stream = chat.summaryWatchers.stream(.bufferingNewest(1))
             Task { [chat] in
-                do { try await chat.refreshSummaries() } catch { chat.errorStream.yield(ChatError.from(error)) }
+                do {
+                    try await chat.refreshSummaries()
+                } catch {
+                    chat.errorStream.yield(ChatError.from(error))
+                    chat.retryLater("summaries", 0, error) { [weak chat] in chat?.refreshOrRetry(attempt: 1) }
+                }
             }
             return stream
         }
@@ -449,11 +573,19 @@ public final class ByoTalkChat {
         }
     }
 
-    private func rewatchPresence(snapshotFor: Int? = nil) async {
+    private func rewatchPresence(snapshotFor: Int? = nil, attempt: Int = 0) async {
         guard transport.isOpen else { return }
         let union = Array(Set(presenceWatchers.values.flatMap(\.userIds)).prefix(200))
-        guard let r = try? await transport.request("presence.watch", ["userIds": .array(union.map { .string($0) })]),
-              let list = try? r["presence"]?.decode([Presence].self) else { return }
+        let r: JSON
+        do {
+            r = try await transport.request("presence.watch", ["userIds": .array(union.map { .string($0) })])
+        } catch {
+            if !union.isEmpty {
+                retryLater("presence", attempt, error) { [weak self] in await self?.rewatchPresence(attempt: attempt + 1) }
+            }
+            return
+        }
+        guard let list = try? r["presence"]?.decode([Presence].self) else { return }
         if union.isEmpty { return }
         for (id, w) in presenceWatchers where snapshotFor == nil || id == snapshotFor {
             for p in list where w.userIds.contains(p.userId) { w.cont.yield(p) }
