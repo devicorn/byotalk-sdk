@@ -7,7 +7,14 @@ import type { ChatServer } from "../server/index.js";
 import { within } from "./flow.js";
 import { cleanName, type Mind, Speakers } from "./mind.js";
 import { splitText } from "./text.js";
-import { AgentError, type AgentMessage, type AgentSettings, type AgentUser } from "./types.js";
+import { AgentError, type AgentMessage, type AgentSettings, type AgentUser, type MaybePromise, type TurnInfo } from "./types.js";
+
+/** An answer that is about to be sent. */
+export interface ChatAnswer extends TurnInfo {
+  text: string;
+  /** The model failed: `text` is the message for that case. */
+  fallback: boolean;
+}
 
 export interface ChatOptions {
   /** In group conversations, answer `"mention"` (messages with the agent's name, or replies to it), `"all"` or `"never"`. Default `"mention"`. */
@@ -18,6 +25,14 @@ export interface ChatOptions {
   historyLimit?: number;
   /** After a restart, messages up to this age are still answered. Default 5. */
   catchUpMinutes?: number;
+  /**
+   * Your own data in the `metadata` of every answer, or a function that returns it for one answer. It may run more than once
+   * for a request, and gets 10 seconds. What a tool passed to `ctx.setMetadata()` is added and wins.
+   *
+   * `ai` and `aiAnswered` belong to the agent and cannot be set. All together may be 4,096 bytes of JSON, 5 levels deep.
+   * With data that is larger or not JSON, the answer is sent without it and `error` says so.
+   */
+  metadata?: Record<string, unknown> | ((answer: ChatAnswer) => MaybePromise<Record<string, unknown> | null | undefined>);
 }
 
 /** In the metadata of a conversation: a person took over. */
@@ -40,7 +55,12 @@ const MAX_REMEMBERED = 10_000;
 const MAX_CATCH_UP_PAGES = 20;
 /** Keeps a catch-up of many conversations below the rate limit of the API. */
 const CATCH_UP_GAP_MS = 50;
-const AGENTS_TTL_MS = 60_000;
+const AGENT_TTL_MS = 5 * 60_000;
+const MAX_KNOWN_USERS = 1_000;
+const METADATA_TIMEOUT_MS = 10_000;
+/** The limits of the API for `metadata`. */
+const METADATA_BYTES = 4_096;
+const METADATA_DEPTH = 5;
 const PART_CHARS = 4_500;
 const MAX_PARTS = 4;
 const TYPING_MS = 3_500;
@@ -95,7 +115,15 @@ interface Lease {
   release: () => Promise<void>;
 }
 
-export interface ChatEngineOptions extends Required<ChatOptions> {
+/** An answer in parts, sent from part `from` on. */
+interface Answer {
+  parts: string[];
+  from: number;
+  last: ServerMessage;
+  metadata: Record<string, unknown>;
+}
+
+export interface ChatEngineOptions extends Required<Omit<ChatOptions, "metadata">>, Pick<ChatOptions, "metadata"> {
   server: ChatServer;
   agentId: string;
   name: () => string;
@@ -120,6 +148,26 @@ export const isGroup = (c: Pick<ServerConversation, "type" | "members">, agentId
   c.type === "group" && (!c.members || c.members.filter((m) => m.userId !== agentId).length !== 1);
 
 export const mentions = (text: string, name: string) => new RegExp(`(?<![\\p{L}\\p{N}_])${escaped(name)}(?![\\p{L}\\p{N}_])`, "iu").test(text);
+
+function depth(v: unknown): number {
+  return v !== null && typeof v === "object" ? 1 + Math.max(0, ...Object.values(v).map(depth)) : 0;
+}
+
+/** A copy of `data` that the API takes. Throws when there is none. */
+function checkedMetadata(data: Record<string, unknown>): Record<string, unknown> {
+  // The database takes neither zero bytes nor halves of a surrogate pair, which cutting a text leaves behind.
+  const clean = (text: string) => text.replace(/\0/g, "").replace(/\p{Surrogate}/gu, "\ufffd");
+  const json = JSON.stringify(data, (_, v: unknown) => {
+    if (typeof v === "string") return clean(v);
+    if (v === null || typeof v !== "object" || Array.isArray(v)) return v;
+    return Object.fromEntries(Object.entries(v).map(([key, value]) => [clean(key), value]));
+  });
+  const { ai: _ai, aiAnswered: _aiAnswered, ...own } = JSON.parse(json) as Record<string, unknown>;
+  const bytes = Buffer.byteLength(JSON.stringify({ ...own, ai: true, aiAnswered: Number.MAX_SAFE_INTEGER }));
+  if (bytes > METADATA_BYTES) throw new Error(`It is ${bytes} bytes of JSON; the limit is ${METADATA_BYTES}`);
+  if (depth(own) > METADATA_DEPTH) throw new Error(`It is nested more than ${METADATA_DEPTH} levels deep`);
+  return own;
+}
 
 /** The same id for the same answer: a retry or a second process cannot send it twice. */
 function messageId(...parts: (string | number)[]): string {
@@ -162,9 +210,10 @@ export class ChatEngine {
   /** Per conversation: messages whose answer the API refuses. */
   private readonly gaveUp = new Map<string, number>();
   /** Long answers whose first part was sent. That part marks the request as answered, so the rest is kept here. */
-  private readonly unsent = new Map<string, { parts: string[]; from: number; last: ServerMessage }>();
+  private readonly unsent = new Map<string, Answer>();
   private catchingUp: Promise<void> | null = null;
-  private agents: { ids: Promise<Set<string>>; at: number } | null = null;
+  /** Whether a user is an agent. Last checked last. */
+  private readonly agents = new Map<string, { agent: Promise<boolean>; at: number }>();
   private stopped = false;
 
   constructor(private readonly o: ChatEngineOptions) {}
@@ -273,13 +322,21 @@ export class ChatEngine {
     return this.toModel((data as ServerMessage[]).reverse().filter((m) => !m.deletedAt && m.senderId), group ? new Speakers() : null);
   }
 
-  async isAgent(userId: string): Promise<boolean> {
-    if (!this.agents || performance.now() - this.agents.at > AGENTS_TTL_MS) {
-      const ids = this.o.server.request<{ data: { agentId: string }[] }>("GET", "/v1/ai/agents").then((r) => new Set(r.data.map((a) => a.agentId)));
-      this.agents = { ids, at: performance.now() };
-      ids.catch(() => (this.agents = null));
-    }
-    return (await this.agents.ids).has(userId);
+  isAgent(userId: string): Promise<boolean> {
+    const known = this.agents.get(userId);
+    if (known && performance.now() - known.at < AGENT_TTL_MS) return known.agent;
+    const agent = this.o.server.request("GET", path`/v1/ai/agents/${userId}`).then(
+      () => true,
+      (e: unknown) => {
+        if ((e as { status?: number }).status === 404) return false;
+        this.agents.delete(userId);
+        throw e;
+      },
+    );
+    this.agents.delete(userId);
+    this.agents.set(userId, { agent, at: performance.now() });
+    if (this.agents.size > MAX_KNOWN_USERS) this.agents.delete(this.agents.keys().next().value!);
+    return agent;
   }
 
   private isCandidate(m: ServerMessage): boolean {
@@ -480,7 +537,7 @@ export class ChatEngine {
       const background = turn.filter((m) => m.senderId !== asker);
       const messages = await this.toModel([...visible, ...background, ...turn.filter((m) => m.senderId === asker)], speakers);
       let paused = false;
-      const text = await this.think({
+      const { text, metadata } = await this.think({
         messages,
         user,
         asker: speakers?.label(user),
@@ -514,7 +571,7 @@ export class ChatEngine {
           return true;
         }
       }
-      if (!(await this.send(cid, text, last, signal))) return true;
+      if (!(await this.send(cid, text, metadata, last, signal))) return true;
       tries.restarts = 0;
       await this.o.markRead(cid, last.seq, job.env).catch(() => {}); // cosmetic
       return next !== undefined && !paused;
@@ -525,14 +582,14 @@ export class ChatEngine {
   }
 
   /** False: the API refuses this answer, and would refuse it again. */
-  private async send(cid: string, text: string, last: ServerMessage, signal: AbortSignal): Promise<boolean> {
+  private async send(cid: string, text: string, metadata: Record<string, unknown>, last: ServerMessage, signal: AbortSignal): Promise<boolean> {
     const parts = splitText(text, PART_CHARS);
     if (parts.length > MAX_PARTS) {
       parts.length = MAX_PARTS;
       parts[MAX_PARTS - 1] += " …";
       this.o.onError(new AgentError("internal", `An answer was longer than ${MAX_PARTS * PART_CHARS} characters and was cut. Ask the model for shorter answers`));
     }
-    return this.sendParts(cid, { parts, from: 0, last }, signal);
+    return this.sendParts(cid, { parts, from: 0, last, metadata }, signal);
   }
 
   /** Sends what an earlier attempt could not, unless a person took over in the meantime. */
@@ -543,16 +600,16 @@ export class ChatEngine {
     this.unsent.delete(cid);
   }
 
-  private async sendParts(cid: string, { parts, from, last }: { parts: string[]; from: number; last: ServerMessage }, signal: AbortSignal): Promise<boolean> {
+  private async sendParts(cid: string, { parts, from, last, metadata }: Answer, signal: AbortSignal): Promise<boolean> {
     const { server, agentId } = this.o;
     for (let i = from; i < parts.length; i++) {
       const clientMsgId = messageId(agentId, cid, last.id, i);
-      const body = { senderId: agentId, text: parts[i]!, clientMsgId, metadata: { ai: true, aiAnswered: last.seq } };
+      const body = { senderId: agentId, text: parts[i]!, clientMsgId, metadata: { ...metadata, ai: true, aiAnswered: last.seq } };
       try {
         await retry(() => server.request("POST", path`/v1/conversations/${cid}/messages`, body, { idempotencyKey: clientMsgId }), SEND_RETRY_MS, signal);
       } catch (e) {
         if (transient(e)) {
-          if (i > 0) this.unsent.set(cid, { parts, from: i, last });
+          if (i > 0) this.unsent.set(cid, { parts, from: i, last, metadata });
           throw e;
         }
         remember(this.gaveUp, cid, last.seq);
@@ -573,29 +630,53 @@ export class ChatEngine {
     pause: () => Promise<void>;
     startTools: () => Promise<boolean>;
     fallback: string;
-  }): Promise<string> {
+  }): Promise<Pick<ChatAnswer, "text"> & Pick<Answer, "metadata">> {
+    const info: TurnInfo = { channel: "chat", agentId: this.o.agentId, conversationId: r.cid, user: r.user };
+    const added: Record<string, unknown> = {};
+    let text = "";
+    let fallback = false;
     try {
       // The effects of a graph's own tools are not visible, so it never runs twice for one request.
       if (this.o.mind.ownTools && !(await r.startTools())) {
         throw new AgentError("internal", "An answer was interrupted. The model runs its own tools, so it was not asked again");
       }
-      let text = "";
       for await (const t of this.o.mind.reply({
-        info: { channel: "chat", agentId: this.o.agentId, conversationId: r.cid, user: r.user },
+        info,
         group: r.group,
         asker: r.asker,
         messages: r.messages,
         signal: r.signal,
         pause: r.pause,
+        setMetadata: (data) => void Object.assign(added, data),
         onTool: r.startTools,
       })) {
         text += t;
       }
-      return text.trim();
+      text = text.trim();
     } catch (e) {
-      if (r.signal.aborted) return "";
+      if (r.signal.aborted) return { text: "", metadata: {} };
       this.o.onError(e instanceof AgentError ? e : new AgentError("internal", "A chat message could not be answered", { cause: e }));
-      return r.fallback;
+      text = r.fallback;
+      fallback = true;
+    }
+    return { text, metadata: text ? await this.metadata({ ...info, text, fallback }, added, r.signal) : {} };
+  }
+
+  /** What the app adds to an answer. A problem with it never holds the answer up. */
+  private async metadata(answer: ChatAnswer, added: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const { metadata } = this.o;
+    let own: Record<string, unknown> | null | undefined;
+    try {
+      own = typeof metadata === "function" ? await within(Promise.resolve().then(() => metadata(answer)), { signal, ms: METADATA_TIMEOUT_MS }) : metadata;
+    } catch (e) {
+      if (signal.aborted) return {};
+      this.o.onError(new AgentError("internal", "`chat.metadata` failed. The answer was sent without its data", { cause: e }));
+    }
+    try {
+      return checkedMetadata({ ...own, ...added });
+    } catch (e) {
+      this.o.onError(new AgentError("internal", "The metadata of an answer cannot be sent. The answer was sent without it", { cause: e }));
+      return {};
     }
   }
 

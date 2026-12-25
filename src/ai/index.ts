@@ -2,7 +2,7 @@
 export { ByotalkAgent, createByotalkAgent } from "./agent.js";
 export type { AgentEvents, AgentOptions, CallOptions as AgentCallOptions, EndedCall } from "./agent.js";
 export { langgraph, type LangGraphOptions } from "./brain.js";
-export type { ChatOptions as AgentChatOptions } from "./chat.js";
+export type { ChatAnswer, ChatOptions as AgentChatOptions } from "./chat.js";
 export type { ContextSource } from "./mind.js";
 export { speech, type SpeechOptions, transcription, type TranscriptionOptions } from "./speech.js";
 export type { VoiceDetector } from "./turns.js";

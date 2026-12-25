@@ -35,6 +35,11 @@ export interface ToolContext extends TurnInfo {
   pause: () => Promise<void>;
   /** Calls only: hangs up after the current reply was spoken. */
   endCall?: () => void;
+  /**
+   * Chat only: adds your own data to the `metadata` of the answer, for example the sources it is based on.
+   * Several calls are merged. See `chat.metadata` for the limits.
+   */
+  setMetadata?: (data: Record<string, unknown>) => void;
 }
 
 export interface AgentTool {
