@@ -1,6 +1,6 @@
 {
   "name": "byotalk",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "ByoTalk chat SDK: realtime client for web, React Native and Node, voice/video calls, server helpers and the db migrate CLI.",
   "license": "MIT",
   "type": "module",
