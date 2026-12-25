@@ -205,6 +205,11 @@ describe("providers", () => {
       await expect(speak(e)).rejects.toThrow(/needs a voice/);
       expect(await resolveSTT(e).transcribe({ wav, pcm: new Int16Array(0), sampleRate: 16_000, language: "hi-IN", signal })).toBe("namaste");
       expect(seen[1]).toMatch(/audio\/transcriptions [\s\S]*name="language"\r\n\r\nhi\r\n/);
+      await resolveSTT({ ...e, body: { languages: ["hi", "en"], keywords: ["ByoTalk"], temperature: 0 } }).transcribe({ wav, pcm: new Int16Array(0), sampleRate: 16_000, language: "hi-IN", signal });
+      expect(seen[2]!.match(/name="languages\[\]"\r\n\r\n(hi|en)\r\n/g)).toHaveLength(2);
+      expect(seen[2]).toMatch(/name="keywords\[\]"\r\n\r\nByoTalk\r\n/);
+      expect(seen[2]).toMatch(/name="temperature"\r\n\r\n0\r\n/);
+      expect(seen[2]).not.toContain('name="language"');
     } finally {
       server.closeAllConnections();
       server.close();

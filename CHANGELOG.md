@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+
+- AI agents: `calls.filler` also takes `{ thinking, tool, afterMs }`. Short sounds such as "Hmm." cover a model that thinks, and "Let me check that." is said only when a tool really starts. A sentence or a list of sentences works as before.
+- AI agents: `call_turn` has `answerMs`, the time until the caller hears the answer itself, and `filler`, which says that a filler was heard first. A turn in which the caller heard only a filler is reported with `answerMs: null`.
+- AI agents: a list in the `body` of an OpenAI-compatible speech to text endpoint is sent as repeated form fields (`keywords[]`, `languages[]`). With `languages`, the single `language` is left out, because such models refuse both.
+
+### Changed
+
+- AI agents: `thinkMs` and `speakMs` of `call_turn` describe the answer, not the filler before it. `call_turn` is now sent when the answer is heard.
+- AI agents: with several fillers, the next one is picked at random, but never the one that was said last.
+- AI agents: with a filler for tools, the model is told not to announce a tool itself, and a sentence that it still writes right before a tool is left out. Callers heard both sentences.
+- AI agents: on calls the model is told to react to what the caller said, to vary how it begins, and to ask only about the part that was unclear.
+
+### Fixed
+
+- AI agents: fillers are no longer part of what the model remembers of the call. It took them for its own words and began to write "One moment, please." itself. `call_ended` still has them in the transcript.
+
 ## 0.9.0
 
 ### Changed

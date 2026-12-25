@@ -15,7 +15,7 @@ import { cleanName, type ContextSource, Mind } from "./mind.js";
 import { loadOpus } from "./opus.js";
 import type { VoiceDetector } from "./turns.js";
 import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
-import { SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession } from "./voice.js";
+import { type Filler, SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession, fillersOf } from "./voice.js";
 
 export interface CallOptions {
   /**
@@ -34,9 +34,12 @@ export interface CallOptions {
   llm?: LLM | LLM[];
   /**
    * Said when an answer takes longer than 0.7 seconds and nothing was said yet, for example "One moment, please."
-   * Several take turns: `["Okay.", "Let me see."]`. They are made when a call starts, so they play at once.
+   * Of several, never the same one twice in a row: `["Okay.", "Let me see."]`. They are made when a call starts, so they play at once.
+   *
+   * People say different things while they think and while they look something up. Separate the two, so that callers do not
+   * hear "One moment" before every answer: `{ thinking: ["Hmm.", "Okay."], tool: "Let me check that.", afterMs: 1200 }`.
    */
-  filler?: string | string[];
+  filler?: Filler;
 }
 
 export interface AgentOptions {
@@ -163,6 +166,7 @@ export class ByotalkAgent {
       context: o.context,
       settings: o.settings ?? {},
       voices: new Set((o.voices ?? []).map((v) => v.id)),
+      toolFiller: !!o.calls && fillersOf(o.calls.filler).tool.length > 0,
       onError,
     });
     this.chat = new ChatEngine({
