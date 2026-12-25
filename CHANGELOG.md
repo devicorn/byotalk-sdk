@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
+
+Released together with `byotalk-react-native-calls` 0.2.0, which needs this version.
 
 ### Added
 
