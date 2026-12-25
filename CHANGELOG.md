@@ -5,7 +5,14 @@
 ### Added
 
 - Calls: `calls.start(conversationId, { signal })`. Aborting the signal cancels a call that is still starting: the camera and microphone are released, the other side stops ringing, and `start()` rejects with the code `cancelled`.
+- React Native calls: sound output is built in. `useCallAudio()` gives the current output and the ones to choose from (loudspeaker, earpiece, wired, Bluetooth), and `setAudioRoute()` works outside React. Headsets are used when they connect, the screen goes dark at the ear and stays on during video. Apps can remove `react-native-incall-manager`, or keep it with `createCalls(chat, { audio: "off" })`.
+- React Native calls: `backgroundAudio` in the config plugin now also works on Android, with a foreground service and a notification.
 - AI agents: `llm`, `stt` and `tts` also take a list. When the first provider fails, hangs or returns nothing, the next one answers in the same turn. A provider that failed is tried last for 30 seconds, or 60 seconds after a rate limit. Each switch is reported as an `error` event.
+
+### Changed
+
+- React Native calls: a voice call without a headset now plays in the earpiece, like a phone call. Before, Android used the loudspeaker. `createCalls(chat, { audio: "speaker" })` brings that back.
+- React Native calls: Expo apps that already set `backgroundAudio: true` get two Android permissions and a service with the next prebuild. Google Play asks for a declaration for them.
 
 ### Fixed
 
@@ -17,6 +24,10 @@
 - Calls: an old status that arrives late does not bring an ended call back.
 - AI agents: a group whose only members are the agent and one person now works like a direct conversation. The agent answers every message, greets on calls and answers its calls without `calls.groups`. Before, it stayed silent on such calls until somebody said its name, which apps that make one group per topic hit on every call.
 - AI agents: when speech to text answers 429, the agent no longer asks again at once. For the next minute it sends one request per turn instead of also transcribing during pauses, so calls recover sooner on providers with low limits.
+- Tokens: when the server refuses a token, the SDK asks the `token` function for a new one and no longer accepts the refused one again. A function that keeps returning the same token now gives a clear `token_invalid` error.
+- Tokens: a `token` function that fails for a moment, such as a network error, no longer ends the connection for good. The SDK tries again with backoff.
+- Tokens: a device clock that runs ahead no longer makes a fresh token look expired, and short tokens no longer cause a refresh loop.
+
 
 ## 0.6.0
 

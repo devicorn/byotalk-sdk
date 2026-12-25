@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Bluetooth headsets on Android 11 and older -->
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <!-- Screen off at the ear -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+</manifest>

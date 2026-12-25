@@ -3,6 +3,9 @@ import { createElement, useEffect, useReducer, useState, type ReactElement } fro
 import { NativeModules, type ViewProps } from "react-native";
 import type { Chat } from "byotalk";
 import { CallClient, type Call, type CallInfo, type CallOptions, type CallState, type Participant } from "byotalk/calls";
+import { manageAudio, type CallAudio } from "./audio.js";
+
+export { setAudioRoute, useCallAudio, type AudioRoute, type AudioState, type CallAudio } from "./audio.js";
 
 interface NativeStream {
   toURL(): string;
@@ -33,13 +36,20 @@ function loadWebRTC(): WebRTC {
   return (webrtc = m);
 }
 
+export interface NativeCallOptions extends CallOptions {
+  /** Where sound plays when no headset is connected. Default "auto": loudspeaker while there is video, else the earpiece. */
+  audio?: CallAudio;
+}
+
 /**
  * Calls for a signed-in chat. Make one per chat, right after createChat(): it receives incoming calls.
- * Same API as `CallClient` from `byotalk/calls`; WebRTC and permission prompts are handled.
+ * Same API as `CallClient` from `byotalk/calls`; WebRTC, permission prompts and sound output are handled.
  */
-export function createCalls(chat: Chat, options: CallOptions = {}): CallClient {
+export function createCalls(chat: Chat, { audio = "auto", ...options }: NativeCallOptions = {}): CallClient {
   const { mediaDevices } = loadWebRTC();
-  return new CallClient(chat, { mediaDevices, ...options });
+  const calls = new CallClient(chat, { mediaDevices, ...options });
+  manageAudio(calls, audio);
+  return calls;
 }
 
 export interface CallVideoProps extends ViewProps {
