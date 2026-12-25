@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- `byotalk-react-native-calls`, a new package for calls in React Native. It brings WebRTC, the camera and microphone permissions (Expo config plugin, or one command for the React Native CLI), `createCalls`, `CallVideo`, `useCall` and `useCurrentCall`.
+- The Kotlin SDK can be installed from JitPack, and the Swift package by version.
+
+### Changed
+
+- React Native needs no polyfill: `createChat()` works without `react-native-get-random-values`. Apps that already import it can keep it.
+- `mediasoup-client` is installed with `byotalk`, so `byotalk/calls` needs no extra package. The core client still does not load it. It stays on 3.24.x: newer releases use syntax that the default Babel setup of React Native CLI apps cannot read.
+
+### Fixed
+
+- React Native: Metro could not see the optional packages in the built files, so `mmkvPersistence()`, `asyncStoragePersistence()` and NetInfo support could fail to find a package that was installed.
+- React Native CLI apps: requests no longer use React Native's own `URL` and `URLSearchParams`. Before React Native 0.80 they throw "not implemented", which stopped chat and calls in apps without a URL polyfill. Expo apps were not affected.
+
 ## 0.5.0
 
 ### Added

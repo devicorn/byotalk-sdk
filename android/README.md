@@ -14,19 +14,19 @@ Calls (audio/video) are not included: use the web or React Native SDK for calls.
 
 ## Install
 
-Not on Maven Central yet. Build from this folder and publish to your local Maven repository:
-
-```bash
-cd byotalk-sdk/android
-./gradlew :byotalk:publishToMavenLocal
-```
+Served by JitPack, built from this repository:
 
 ```kotlin
-// settings.gradle.kts: repositories { mavenLocal(); mavenCentral() }
+// settings.gradle.kts, dependencyResolutionManagement
+repositories { google(); mavenCentral(); maven("https://jitpack.io") }
+
+// build.gradle.kts
 dependencies {
-    implementation("com.byotalk:byotalk:0.2.0")
+    implementation("com.github.devicorn.byotalk-sdk:byotalk-android:v0.6.0")
 }
 ```
+
+On a plain JVM, use the core client alone: `com.github.devicorn.byotalk-sdk:byotalk:v0.6.0`.
 
 For the Android helpers, include the `byotalk-android` module as a project dependency (or copy its single file).
 The app needs `android.permission.INTERNET` (the helper module declares it, plus `ACCESS_NETWORK_STATE`).

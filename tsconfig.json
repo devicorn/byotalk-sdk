@@ -12,7 +12,8 @@
     "skipLibCheck": true,
     "types": ["node"],
     "noEmit": true,
+    "paths": { "byotalk": ["./src/core/index.ts"], "byotalk/calls": ["./src/calls/index.ts"] },
     "ignoreDeprecations": "6.0"
   },
-  "include": ["src", "test", "scripts", "tsup.config.ts", "vitest.config.ts"]
+  "include": ["src", "packages/*/src", "test", "scripts", "tsup.config.ts", "vitest.config.ts"]
 }

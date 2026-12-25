@@ -1,0 +1,4 @@
+{
+  "main": "../dist/react-native.cjs",
+  "types": "../dist/react-native.d.ts"
+}

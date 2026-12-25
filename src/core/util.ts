@@ -1,9 +1,14 @@
 import type { Unsubscribe } from "./types.js";
 
-/** UUIDv7 (time-ordered) for clientMsgId; uses only Web Crypto. */
+/**
+ * UUIDv7 (time-ordered) for clientMsgId and idempotency keys. These ids only de-duplicate one sender's own
+ * requests and are not secrets, so Math.random is enough where Web Crypto is missing (React Native's Hermes).
+ */
 export function uuidv7(now = Date.now()): string {
   const b = new Uint8Array(16);
-  crypto.getRandomValues(b);
+  const c = (globalThis as { crypto?: Crypto }).crypto;
+  if (typeof c?.getRandomValues === "function") c.getRandomValues(b);
+  else for (let i = 6; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
   let t = now;
   for (let i = 5; i >= 0; i--) {
     b[i] = t % 256;

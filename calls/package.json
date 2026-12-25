@@ -1,0 +1,4 @@
+{
+  "main": "../dist/calls.cjs",
+  "types": "../dist/calls.d.ts"
+}

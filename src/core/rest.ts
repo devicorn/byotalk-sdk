@@ -20,9 +20,10 @@ export class RestClient {
   ) {}
 
   async request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-    const url = new URL(this.baseUrl.replace(/\/$/, "") + path);
-    url.searchParams.set("env", this.env);
-    for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
+    // Built by hand: React Native's own URLSearchParams.set throws before 0.80.
+    const query = { env: this.env, ...opts.query };
+    const pairs = Object.entries(query).flatMap(([k, v]) => (v === undefined ? [] : `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`));
+    const url = `${this.baseUrl.replace(/\/$/, "")}${path}${path.includes("?") ? "&" : "?"}${pairs.join("&")}`;
     const retrySafe = method === "GET" || opts.idempotent === true;
     const idemKey = opts.idempotent && method !== "GET" ? uuidv7() : undefined;
     let refreshed = false;
