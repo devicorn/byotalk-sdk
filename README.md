@@ -137,6 +137,8 @@ await call.startScreenShare();
 await call.leave(); // a 1:1 call ends for both
 ```
 
+Pass `{ signal }` to `calls.start` to cancel a call that is still starting, for example when its screen closes.
+
 Media goes through ByoTalk's own media server (an SFU) and TURN server, encrypted in transit (DTLS-SRTP); calls are not end-to-end encrypted and are never recorded. Reconnection after network changes is automatic. `mediasoup-client` is loaded only by `byotalk/calls`; importing `byotalk` does not load it.
 
 ### Calls in React Native
@@ -193,6 +195,7 @@ await agent.start();
 ```
 
 - `llm` as `{ baseUrl, model, apiKey }` covers every OpenAI-compatible endpoint: OpenRouter, DeepSeek, GLM, Ollama, your own gateway. For OpenAI itself with `tools`, pass a Vercel AI SDK or LangChain model (Responses API).
+- `llm`, `stt` and `tts` also take a list, such as `stt: [groq, openai]`. When one provider fails or hangs, the next one answers. The voice from the settings belongs to the first `tts`; give the others their own voice.
 - Rules, voice and behaviour can be changed in the dashboard (**AI agents**) without a deploy. Dashboard rules have priority over `instructions` and `context`.
 - Pauses, interruptions, several messages in a row, retries and duplicate events are handled for you.
 - `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.

@@ -5,6 +5,7 @@
 ### Added
 
 - Calls: `calls.start(conversationId, { signal })`. Aborting the signal cancels a call that is still starting: the camera and microphone are released, the other side stops ringing, and `start()` rejects with the code `cancelled`.
+- AI agents: `llm`, `stt` and `tts` also take a list. When the first provider fails, hangs or returns nothing, the next one answers in the same turn. A provider that failed is tried last for 30 seconds, or 60 seconds after a rate limit. Each switch is reported as an `error` event.
 
 ### Fixed
 

@@ -8,11 +8,10 @@ import { Transport, type WebSocketCtor } from "../core/transport.js";
 import { Emitter, path } from "../core/util.js";
 import { SDK_VERSION } from "../core/version.js";
 import type { ChatServer } from "../server/index.js";
-import { resolveLLM } from "./brain.js";
 import { CallLink } from "./call.js";
 import { ChatEngine, type ChatOptions, isGroup, PAUSED, retry, transient, wait } from "./chat.js";
+import { resolveLLMs, resolveSTTs, resolveTTSs } from "./fallback.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
-import { resolveSTT, resolveTTS } from "./speech.js";
 import type { VoiceDetector } from "./turns.js";
 import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
 import type { TranscriptEntry } from "./voice.js";
@@ -37,11 +36,15 @@ export interface AgentOptions {
   /** Shown to users, and the name the agent answers to in groups. Default: the name of the existing user. */
   name?: string;
   imageUrl?: string;
-  /** Any model: LangChain, LangGraph, Vercel AI SDK, an OpenAI-compatible endpoint, or a function. */
-  llm: LLM;
+  /**
+   * Any model: LangChain, LangGraph, Vercel AI SDK, an OpenAI-compatible endpoint, or a function.
+   * `llm`, `stt` and `tts` also take a list: when the first provider fails or hangs, the next one answers.
+   */
+  llm: LLM | LLM[];
   /** Speech recognition. Calls need `stt` and `tts`. */
-  stt?: STT;
-  tts?: TTS;
+  stt?: STT | STT[];
+  /** In a list, the voice of the settings belongs to the first provider. The others use their own. */
+  tts?: TTS | TTS[];
   /** The voices people can choose from in the portal. */
   voices?: Voice[];
   /** What the agent is for and how it behaves. Rules set in the portal have priority. */
@@ -120,15 +123,15 @@ export class ByotalkAgent {
     if (!o.userId) throw invalid("`userId` is missing");
     if (!!o.stt !== !!o.tts) throw invalid("Calls need both `stt` and `tts`");
     if (!o.realtimeUrl && o.server.baseUrl !== API) throw invalid("`realtimeUrl` is needed when the ChatServer has its own `baseUrl`");
-    const brain = resolveLLM(o.llm);
+    const onError = (e: AgentError) => this.report(e);
+    const brain = resolveLLMs(o.llm, onError);
     if (o.tools?.length && !brain.tools) throw invalid("This model runs its own tools. Add your tools to the graph or agent instead of `tools`");
     this.llmName = brain.name;
-    this.stt = o.stt ? resolveSTT(o.stt) : null;
-    this.tts = o.tts ? resolveTTS(o.tts) : null;
+    this.stt = o.stt ? resolveSTTs(o.stt, onError) : null;
+    this.tts = o.tts ? resolveTTSs(o.tts, onError) : null;
     this.WS = o.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
     this.name = o.name ?? o.userId;
     this.auth = new AuthManager(async () => o.server.createToken(o.userId, { expiresIn: 3600 }));
-    const onError = (e: AgentError) => this.report(e);
     const name = () => cleanName(this.name, o.userId);
     this.mind = new Mind({
       server: o.server,
