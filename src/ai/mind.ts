@@ -15,8 +15,10 @@ const CONTEXT_TIMEOUT_MS = 10_000;
 const USER_TTL_MS = 5 * 60_000;
 const MAX_USERS = 1_000;
 const TOOL_TIMEOUT_MS = { chat: 120_000, voice: 30_000 } as const;
-/** What a caller's tools returned is kept for the rest of the call: the spoken answers leave most of it out. */
+/** What a person's tools returned is kept for the next answers: the text of an answer leaves most of it out. */
 const MAX_RESULTS = 8;
+/** A call forgets them when it ends. A chat has no end. */
+const CHAT_RESULTS_TTL_MS = 24 * 3_600_000;
 const MAX_RESULT_CHARS = 2_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -48,6 +50,24 @@ export function mergeSettings(code: Partial<AgentSettings>, portal: Partial<Agen
   out["chatEnabled"] = (code.chatEnabled ?? true) && (portal.chatEnabled ?? true);
   out["callsEnabled"] = (code.callsEnabled ?? true) && (portal.callsEnabled ?? true);
   return out as unknown as AgentSettings;
+}
+
+interface ToolResult {
+  text: string;
+  at: number;
+}
+
+function resultsKey(info: TurnInfo): string {
+  return `${info.callId ?? info.conversationId} ${info.user.id}`;
+}
+
+function expired(r: ToolResult): boolean {
+  return Date.now() - r.at >= CHAT_RESULTS_TTL_MS;
+}
+
+function ago(ms: number): string {
+  const min = Math.floor(ms / 60_000);
+  return min < 1 ? "just now" : min < 60 ? `${min} min ago` : `${Math.floor(min / 60)} h ago`;
 }
 
 function brief(value: unknown): string {
@@ -130,8 +150,8 @@ export class Mind {
   private portalAt = -Infinity;
   private loading: Promise<Partial<AgentSettings>> | null = null;
   private readonly contexts = new Map<string, { value: string; at: number; refreshing: boolean }>();
-  /** Per call and person: in a group, nobody gets to hear what a tool returned for somebody else. */
-  private readonly results = new Map<string, string[]>();
+  /** Per call or conversation, and person: in a group, nobody gets to hear what a tool returned for somebody else. Last used last. */
+  private readonly results = { chat: new Map<string, ToolResult[]>(), voice: new Map<string, ToolResult[]>() };
   private readonly users = new Map<string, { user: Promise<AgentUser>; at: number }>();
   private wrongVoice: string | null = null;
 
@@ -192,25 +212,46 @@ export class Mind {
 
   /** Forgets the context of a finished call. */
   forget(callId: string): void {
-    for (const kept of [this.contexts, this.results]) for (const k of kept.keys()) if (k.startsWith(`${callId} `)) kept.delete(k);
+    for (const kept of [this.contexts, this.results.voice]) for (const k of kept.keys()) if (k.startsWith(`${callId} `)) kept.delete(k);
   }
 
   private remember(info: TurnInfo, tool: string, args: unknown, result: unknown): void {
-    if (!info.callId) return;
-    const key = `${info.callId} ${info.user.id}`;
-    const kept = this.results.get(key) ?? [];
-    kept.push(`${tool}(${brief(args)}): ${brief(result)}`);
+    const results = this.results[info.channel];
+    const key = resultsKey(info);
+    const kept = this.remembered(info);
+    kept.push({ text: `${tool}(${brief(args)}): ${brief(result)}`, at: Date.now() });
     if (kept.length > MAX_RESULTS) kept.shift();
-    this.results.delete(key);
-    this.results.set(key, kept);
-    if (this.results.size > MAX_USERS) this.results.delete(this.results.keys().next().value!);
+    results.delete(key);
+    results.set(key, kept);
+    for (const [k, old] of results) {
+      if (results.size <= MAX_USERS && !(info.channel === "chat" && expired(old.at(-1)!))) break;
+      results.delete(k);
+    }
+  }
+
+  private remembered(info: TurnInfo): ToolResult[] {
+    const kept = this.results[info.channel].get(resultsKey(info)) ?? [];
+    return info.channel === "chat" ? kept.filter((r) => !expired(r)) : kept;
   }
 
   async *reply(r: ReplyRequest): AsyncGenerator<string> {
     const { info, signal } = r;
     const [settings, userContext] = await within(Promise.all([this.settings(), this.context(info)]), { signal, ms: CONTEXT_TIMEOUT_MS * 2 });
-    const system = buildSystem({ channel: info.channel, name: this.o.name(), group: r.group, asker: r.asker, settings, context: this.o.instructions, userContext, toolFiller: this.o.toolFiller, toolResults: info.callId ? this.results.get(`${info.callId} ${info.user.id}`) : undefined });
+    const brain = info.channel === "voice" ? (this.o.callBrain ?? this.o.brain) : this.o.brain;
     const messages = alternate(r.messages);
+    const now = Date.now();
+    const system = buildSystem({
+      channel: info.channel,
+      name: this.o.name(),
+      group: r.group,
+      asker: r.asker,
+      settings,
+      context: this.o.instructions,
+      userContext,
+      toolFiller: this.o.toolFiller,
+      toolResults: this.remembered(info).map((t) => (info.channel === "chat" ? `${ago(now - t.at)}: ${t.text}` : t.text)),
+      mayHaveActed: (this.o.tools.length > 0 || !brain.tools) && messages.some((m) => m.role === "assistant"),
+    });
     let running = 0;
     let usedTool = false;
     let toolsRun = 0;
@@ -263,7 +304,6 @@ export class Mind {
       },
     }));
 
-    const brain = info.channel === "voice" ? (this.o.callBrain ?? this.o.brain) : this.o.brain;
     for (let attempt = 0; ; attempt++) {
       let any = false;
       try {

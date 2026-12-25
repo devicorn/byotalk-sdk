@@ -101,6 +101,8 @@ const HISTORY_LIMIT = 100;
 const HOLD_PROBE_MS = 700;
 /** Nothing recognised after this time: it is noise, and the agent speaks. */
 const HOLD_MAX_MS = 2_500;
+/** The same while speech to text has not answered yet: a slow provider does not turn words into noise. */
+const HOLD_TRANSCRIBING_MS = 8_000;
 /** Whoever starts to talk this soon after the greeting began has not heard it yet. */
 const CROSSING_MS = 700;
 const FILLER_MS = 700;
@@ -592,12 +594,13 @@ export class VoiceSession {
     for (const e of this.ears.values()) {
       e.ear.tick(now);
       if (!e.holding || !e.ear.talking || e.ear.heard) continue;
-      if (now - e.heldAt >= HOLD_MAX_MS) {
+      const heldMs = now - e.heldAt;
+      // First, because whoever talks on after a pause has just cancelled the request that was running.
+      if (heldMs >= HOLD_PROBE_MS && heldMs < HOLD_TRANSCRIBING_MS && now >= this.sttLimitedUntil) e.ear.probe();
+      if (heldMs >= (e.ear.transcribing ? HOLD_TRANSCRIBING_MS : HOLD_MAX_MS)) {
         e.holding = false;
         e.ignored = true;
         this.release();
-      } else if (now - e.heldAt >= HOLD_PROBE_MS && now >= this.sttLimitedUntil) {
-        e.ear.probe();
       }
     }
     const r = this.reply;

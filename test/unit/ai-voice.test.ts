@@ -23,6 +23,8 @@ class Call {
   heardNow: string | Error = "";
   /** Requests to speech to text. */
   asked = 0;
+  /** How long speech to text takes. */
+  sttMs = 0;
   answer: (r: ThinkRequest) => AsyncIterable<string> = async function* () { yield "Sure, I can do that."; };
   ttsFails = false;
   /** How many times the voice returns silence before it speaks, and how long it is silent before each first word. */
@@ -46,7 +48,7 @@ class Call {
         clear: async () => this.queue.splice(0).length,
         hangUp: () => { this.hungUp = true; this.session.stop(); },
       },
-      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { this.asked++; if (this.heardNow instanceof Error) throw this.heardNow; return this.heardNow; } } as never,
+      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { this.asked++; const heard = this.heardNow; if (this.sttMs) await new Promise((r) => setTimeout(r, this.sttMs)); if (heard instanceof Error) throw heard; return heard; } } as never,
       tts: {
         kind: "byotalk-tts", name: "fake",
         speak: (r: { text: string }) => sing(this, r.text),
@@ -197,6 +199,58 @@ describe("voice session", () => {
     c.session.stop();
   });
 
+  it.each([2200, 3500, 5000])("is interrupted when speech to text takes %i ms", async (sttMs) => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    const long = "This is a very long answer that goes on and on. ".repeat(6).trim();
+    c.answer = async function* () { yield long; };
+    await c.say("Tell me everything.");
+    await c.run(2500);
+    c.sttMs = sttMs;
+    c.answer = async function* () { yield "Yes, on Sunday."; };
+    await c.say("Stop, are you open on Sunday?", 2000);
+    const before = c.playedFrames;
+    await c.run(sttMs);
+    expect(c.playedFrames - before).toBeLessThan(5);
+    await c.run(2500);
+    expect(c.lines.slice(-3)).toEqual([expect.stringMatching(/^assistant: This is .* --$/), "user: Stop, are you open on Sunday?", "assistant: Yes, on Sunday."]);
+  });
+  it("is interrupted by a caller who pauses while speech to text is slow", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    const long = "This is a very long answer that goes on and on. ".repeat(6).trim();
+    c.answer = async function* () { yield long; };
+    await c.say("Tell me everything.");
+    await c.run(2500);
+    c.sttMs = 4800;
+    c.answer = async function* () { yield "It is forty nine euros."; };
+    await c.say("Wait, stop please.", 1300);
+    const before = c.playedFrames;
+    await c.run(500);
+    await c.say("Wait, stop please. What is the price?", 2000);
+    await c.run(4800);
+    expect(c.playedFrames - before).toBeLessThan(5);
+    await c.run(2500);
+    expect(c.lines.slice(-3)).toEqual([expect.stringMatching(/^assistant: This is .* --$/), "user: Wait, stop please. What is the price?", "assistant: It is forty nine euros."]);
+  });
+  it("does not wait forever for speech to text while there is a sound", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    c.answer = async function* () { yield "This is a very long answer that goes on and on. ".repeat(6).trim(); };
+    await c.say("Tell me everything.");
+    await c.run(2500);
+    c.sttMs = 9_900;
+    c.heardNow = "";
+    await c.run(3_000, true);
+    const before = c.playedFrames;
+    await c.run(4_500, true);
+    expect(c.playedFrames).toBe(before);
+    await c.run(2_000, true);
+    expect(c.playedFrames).toBeGreaterThan(before + 40);
+  });
   it("does not stop when interruptions are off, and answers afterwards", async () => {
     const c = new Call({ settings: { interruptions: "off" } });
     const text = "This is a rather long sentence that takes some seconds to say.";
@@ -530,6 +584,48 @@ describe("voice session with a slow answer", () => {
     c.session.stop();
   });
 
+  it.each([0, 2200, 5000])("is interrupted during a filler when speech to text takes %i ms", async (sttMs) => {
+    const filler = "One moment please, I am looking that up for you in our calendar right now.";
+    const c = new Call({ filler: { tool: filler } });
+    await c.begin();
+    await c.run(1500);
+    c.answer = async function* (r) {
+      await r.onTool?.();
+      await new Promise((done) => setTimeout(done, 20_000));
+      yield "You are booked for Friday.";
+    };
+    await c.say("Book Friday for me.");
+    await c.run(1500);
+    c.sttMs = sttMs;
+    c.answer = async function* () { yield "Okay, Monday then."; };
+    await c.say("No, make it Monday.", 1000);
+    const before = c.playedFrames;
+    await c.run(sttMs);
+    expect(c.playedFrames - before).toBeLessThan(5);
+    await c.run(3000);
+    expect(c.lines.slice(-3)).toEqual([expect.stringMatching(/^assistant: One moment .* --$/), "user: No, make it Monday.", "assistant: Okay, Monday then."]);
+    expect(c.thinks.at(-1)!.messages.some((x) => x.content.includes("One moment"))).toBe(false);
+    c.session.stop();
+  });
+  it("goes on with the filler and the answer after a noise", async () => {
+    const filler = "One moment please, I am looking that up for you in our calendar right now.";
+    const c = new Call({ filler: { tool: filler } });
+    await c.begin();
+    await c.run(1500);
+    c.answer = async function* (r) {
+      await r.onTool?.();
+      await new Promise((done) => setTimeout(done, 5_000));
+      yield "You are booked for Friday.";
+    };
+    await c.say("Book Friday for me.");
+    await c.run(1500);
+    c.sttMs = 2200;
+    c.heardNow = "";
+    await c.run(1000, true);
+    await c.run(12_000);
+    expect(c.lines.at(-1)).toBe(`assistant: ${filler} You are booked for Friday.`);
+    c.session.stop();
+  });
   it("tells a filler from the answer in the timing", async () => {
     const c = new Call({ filler: "One moment, please." });
     c.answer = async function* () { await later(4000); yield "Here it is, all done."; };
