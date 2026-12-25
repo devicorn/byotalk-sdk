@@ -1,26 +1,15 @@
 # Changelog
 
-## 0.8.0
+## 0.8.1
+
+The npm package `byotalk` 0.8.0 was built before the changes below were merged, so npm gets them with this version. The git tag `v0.8.0`, which the Kotlin, Swift and Dart packages are installed from, already contains them.
 
 ### Added
 
-- AI agents: `calls.llm` sets a model for calls only, so that chat can keep a slower and more thorough one.
-- AI agents: `calls.filler` is said when an answer takes longer than 0.7 seconds, for example "One moment, please." It is made in advance and plays at once.
-- AI agents: the `call_turn` event tells how long each step of an answer took: listening, speech to text, thinking and speaking. It contains nothing that was said.
 - Calls: `calls.dispose()` hangs up and stops listening, for apps that create more than one `CallClient`.
-
-### Changed
-
-- AI agents: with a list of `stt` providers, the next one also starts when the first has not answered after 1.2 seconds, and the first answer is used. A slow provider can therefore cause a second, billed request. A provider that fails again and again is left alone for longer, up to 5 minutes.
-- AI agents: the greeting is made once and then plays at once in later calls.
-- AI agents: answers in calls are shorter by default.
 
 ### Fixed
 
-- AI agents: steady background noise, such as a fan or traffic, no longer counts as a caller who never stops talking. Before, the agent could stay silent for the whole call, greeting included. An answer now waits at most 4 seconds for a sound without words.
-- AI agents: text that speech recognition invents for silence or noise is ignored.
-- AI agents: when a voice returns silent audio for a short word, the agent asks again. Silence before the first word is cut.
-- AI agents: during a call the agent remembers what its tools returned, so it does not look up the same thing again.
 - Tokens: `connect()` rejects with the real reason, such as `token_invalid`, instead of a general "Connection failed".
 - Tokens: the Kotlin, Swift and Dart SDKs now recover from a refused token and a failing `token` function like the JavaScript SDK does since 0.7.0.
 - Server SDK: TypeScript projects without `@types/node` compile. `webhooks.verify()` takes any `Uint8Array`, and says so when it gets the parsed JSON instead of the raw body.
@@ -41,6 +30,27 @@
 - Kotlin, Swift and Dart: unsent messages keep their order, survive a restart when storage is set, and `retry()` never sends one twice.
 - Kotlin, Swift and Dart: after a change of user nothing of the previous user is shown or sent.
 - Swift: a `Conversation` that outlives its `Chat` no longer crashes the app.
+
+## 0.8.0
+
+### Added
+
+- AI agents: `calls.llm` sets a model for calls only, so that chat can keep a slower and more thorough one.
+- AI agents: `calls.filler` is said when an answer takes longer than 0.7 seconds, for example "One moment, please." It is made in advance and plays at once.
+- AI agents: the `call_turn` event tells how long each step of an answer took: listening, speech to text, thinking and speaking. It contains nothing that was said.
+
+### Changed
+
+- AI agents: with a list of `stt` providers, the next one also starts when the first has not answered after 1.2 seconds, and the first answer is used. A slow provider can therefore cause a second, billed request. A provider that fails again and again is left alone for longer, up to 5 minutes.
+- AI agents: the greeting is made once and then plays at once in later calls.
+- AI agents: answers in calls are shorter by default.
+
+### Fixed
+
+- AI agents: steady background noise, such as a fan or traffic, no longer counts as a caller who never stops talking. Before, the agent could stay silent for the whole call, greeting included. An answer now waits at most 4 seconds for a sound without words.
+- AI agents: text that speech recognition invents for silence or noise is ignored.
+- AI agents: when a voice returns silent audio for a short word, the agent asks again. Silence before the first word is cut.
+- AI agents: during a call the agent remembers what its tools returned, so it does not look up the same thing again.
 
 ## 0.7.0
 
