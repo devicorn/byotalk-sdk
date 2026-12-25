@@ -71,8 +71,13 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
       form.set("file", new Blob([req.wav as Uint8Array<ArrayBuffer>], { type: "audio/wav" }), "speech.wav");
       form.set("model", e.model);
       form.set("response_format", "json");
-      if (req.language) form.set("language", isoLanguage(req.language));
-      for (const [k, v] of Object.entries(e.body ?? {})) form.set(k, typeof v === "string" ? v : JSON.stringify(v));
+      // Models that take several languages refuse a request that has `language` too.
+      if (req.language && !e.body?.languages) form.set("language", isoLanguage(req.language));
+      for (const [k, v] of Object.entries(e.body ?? {})) {
+        // A list is sent the way forms send lists: `keywords[]=a`, `keywords[]=b`.
+        if (Array.isArray(v)) for (const x of v) form.append(`${k}[]`, typeof x === "string" ? x : JSON.stringify(x));
+        else form.set(k, typeof v === "string" ? v : JSON.stringify(v));
+      }
       // Node reads a form with a file in the background. When the request is cancelled meanwhile, that read throws where
       // nobody can catch it, and the process ends. So the form is turned into bytes first.
       const packed = new Response(form);

@@ -15,6 +15,8 @@ export interface PromptParts {
   settings: Pick<AgentSettings, "language" | "replyLength" | "rules">;
   context: string;
   userContext: string;
+  /** Calls: a filler is said when a tool starts, so the model must not announce the tool as well. */
+  toolFiller?: boolean;
   /** Calls: what the tools returned for this person earlier in the call. */
   toolResults?: string[];
 }
@@ -27,9 +29,15 @@ export function buildSystem(p: PromptParts): string {
           "You are on a phone call. Your words are spoken aloud, and the caller's words reach you through speech recognition, so they can contain mistakes.",
           "Use plain spoken sentences: no lists, headings, markdown, links or emoji.",
           "Say numbers, dates and amounts the way a person says them.",
-          "Before you use a tool that can take a moment, first say one very short sentence about it, so that the caller does not hear silence.",
-          "Say that once. If you need the tool again, do not comment on it: give the result when you have it.",
-          "Ask one question at a time. If something was unclear, ask the caller to repeat it.",
+          ...(p.toolFiller
+            ? ["Use tools without a word before them or between them: the caller already hears that you are looking something up. Speak when you have the result."]
+            : [
+                "Before you use a tool that can take a moment, first say one very short sentence about it, so that the caller does not hear silence.",
+                "Say that once. If you need the tool again, do not comment on it: give the result when you have it.",
+              ]),
+          "Listen first: answer what the caller means, also when the words are wrong, short or mixed from two languages. When they correct you or change their mind, go with it at once.",
+          "When it helps, start with a few words that react to what they just said, and then go on. Do not repeat their sentence back, and do not begin two answers in a row the same way.",
+          "Ask one question at a time. If a part was unclear, say what you understood and ask only about that part, not to repeat everything.",
           "A message in [square brackets] is a note from the phone system, not from the caller. Act on it and do not mention it.",
         ];
   const length = LENGTH[p.channel][p.settings.replyLength ?? (p.channel === "voice" ? "short" : "medium")];

@@ -46,6 +46,41 @@ export async function* withoutThinking(source: AsyncIterable<string>): AsyncGene
   if (state === "start" && buf.trim()) yield buf.trimStart();
 }
 
+/**
+ * Leaves out a sentence that only leads up to a tool, such as "Let me check that" or the model's own plan. Callers hear
+ * a filler there. The first sentence of every step waits until the next one starts, which takes the model a moment.
+ * `tools`: how many tools ran so far. `keep`: the tool ends the conversation, so the sentence before it is a goodbye.
+ */
+export async function* withoutLeadIn(source: AsyncIterable<string>, o: { tools: () => number; keep: () => boolean }): AsyncGenerator<string> {
+  let held = "";
+  let holding = true;
+  let seen = o.tools();
+  for await (const piece of source) {
+    if (o.tools() !== seen) {
+      if (o.keep()) {
+        if (held) yield held;
+        held = "";
+      }
+      // Without an answer after the tool, the sentence before it is all there is.
+      if (!piece.trim()) continue;
+      seen = o.tools();
+      held = "";
+      holding = true;
+    }
+    if (!holding) {
+      yield piece;
+      continue;
+    }
+    held += piece;
+    if (/[.!?।؟。！？…]["'”’)\]]*\s+\S/u.test(held)) {
+      holding = false;
+      yield held;
+      held = "";
+    }
+  }
+  if (held) yield held;
+}
+
 /** Markdown, links and emoji read aloud sound broken. */
 export function speakable(text: string): string {
   return text

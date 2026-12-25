@@ -6,7 +6,7 @@ import { backoffDelay, sleep } from "../core/util.js";
 import { loadOpus, type OpusDecoder, type OpusEncoder } from "./opus.js";
 import type { VoiceDetector } from "./turns.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentUser, type SpeechToText, type TextToSpeech } from "./types.js";
-import { type SoundCache, type ThinkRequest, type TranscriptEntry, type TurnTiming, VoiceSession } from "./voice.js";
+import { type Filler, type SoundCache, type ThinkRequest, type TranscriptEntry, type TurnTiming, VoiceSession } from "./voice.js";
 
 export interface CallLinkOptions {
   call: CallInfo;
@@ -19,7 +19,7 @@ export interface CallLinkOptions {
   stt: SpeechToText;
   tts: TextToSpeech;
   detector?: (() => VoiceDetector) | undefined;
-  filler?: string | string[] | undefined;
+  filler?: Filler | undefined;
   sounds?: SoundCache | undefined;
   onTurn?: (timing: TurnTiming, user: AgentUser) => void;
   settings: () => Promise<AgentSettings>;

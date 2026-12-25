@@ -1,7 +1,7 @@
 import { Speakers } from "../../src/ai/mind.js";
 import { isGroup } from "../../src/ai/chat.js";
 import { describe, expect, it } from "vitest";
-import { isBackchannel, looksUnfinished, SentenceChunker, speakable, splitText, withoutThinking } from "../../src/ai/text.js";
+import { isBackchannel, looksUnfinished, SentenceChunker, speakable, splitText, withoutLeadIn, withoutThinking } from "../../src/ai/text.js";
 import { buildSystem } from "../../src/ai/prompt.js";
 
 const think = async (parts: string[]) => {
@@ -68,6 +68,15 @@ it("puts portal rules last and says they win", () => {
   expect(s.endsWith("Never discuss prices.")).toBe(true);
 });
 
+it("does not let the model announce a tool when a filler does", () => {
+  const p = { name: "Asha", group: false, settings: { language: null, replyLength: null, rules: null }, context: "", userContext: "" };
+  const announce = "first say one very short sentence";
+  expect(buildSystem({ ...p, channel: "voice" })).toContain(announce);
+  const s = buildSystem({ ...p, channel: "voice", toolFiller: true });
+  expect(s).not.toContain(announce);
+  expect(s).toContain("Use tools without a word before them");
+});
+
 it("tells a group agent whom it answers", () => {
   const p = { channel: "chat" as const, name: "Asha", group: true, settings: { language: null, replyLength: null, rules: null }, context: "", userContext: "" };
   expect(buildSystem({ ...p, asker: "Ana" })).toContain("You are answering Ana. Only Ana can ask you to do something now");
@@ -95,4 +104,36 @@ describe("isGroup", () => {
     expect(isGroup({ type: "direct", members: m("bot", "ana") }, "bot")).toBe(false);
     expect(isGroup({ type: "livestream", members: m("bot", "ana") }, "bot")).toBe(false);
   });
+});
+
+// A number stands for a tool that ran at that point.
+const spoken = async (steps: (string | 1)[], keep = false) => {
+  let tools = 0;
+  const source = async function* () {
+    for (const s of steps) {
+      if (s === 1) tools++;
+      else yield s;
+    }
+  };
+  const out: string[] = [];
+  for await (const t of withoutLeadIn(source(), { tools: () => tools, keep: () => keep })) out.push(t);
+  return out;
+};
+
+it("leaves out the sentence that leads up to a tool", async () => {
+  expect((await spoken(["I'll check ", "a few names.", "", 1, "", "Kavora is free. ", "Want it?"])).join("")).toBe("Kavora is free. Want it?");
+  expect((await spoken(["First round.", 1, "", "None, so one more round.", 1, "Kavora is free."])).join("")).toBe("Kavora is free.");
+  expect((await spoken([1, "Kavora is free."])).join("")).toBe("Kavora is free.");
+});
+
+it("keeps what is not a lead-in", async () => {
+  // The first sentence goes out as soon as the second one starts, and the rest is not held.
+  expect(await spoken(["Nice idea.", " Who", " is it", " for?"])).toEqual(["Nice idea. Who", " is it", " for?"]);
+  expect((await spoken(["अच्छा। ", "किसके लिए?"])).join("")).toBe("अच्छा। किसके लिए?");
+  expect((await spoken(["Sure"])).join("")).toBe("Sure");
+  // Already said, so it stays.
+  expect((await spoken(["Nice idea. Who is it for? ", 1, "Kavora is free."])).join("")).toBe("Nice idea. Who is it for? Kavora is free.");
+  // Nothing came after the tool, or the tool ends the call.
+  expect((await spoken(["I sent it.", 1, ""])).join("")).toBe("I sent it.");
+  expect((await spoken(["Goodbye!", 1, "", " Take care."], true)).join("")).toBe("Goodbye! Take care.");
 });

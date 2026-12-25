@@ -3,7 +3,7 @@ import { CALL_RATE, FRAME_SAMPLES } from "../../src/ai/audio.js";
 import { guard, TimeoutError, within } from "../../src/ai/flow.js";
 import { isInvented } from "../../src/ai/text.js";
 import { AgentError, type AgentSettings, type AgentUser } from "../../src/ai/types.js";
-import { type ThinkRequest, type TurnTiming, SoundCache, VoiceSession } from "../../src/ai/voice.js";
+import { type Filler, type ThinkRequest, type TurnTiming, SoundCache, VoiceSession } from "../../src/ai/voice.js";
 
 const none: AgentSettings = {
   chatEnabled: null, callsEnabled: null, rules: null, greeting: null, fallback: null, language: null, voice: null,
@@ -38,7 +38,7 @@ class Call {
 
   readonly timings: TurnTiming[] = [];
 
-  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: string | string[]; sounds?: SoundCache } = {}) {
+  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: Filler; sounds?: SoundCache } = {}) {
     Object.assign(this.settings, o.settings);
     this.session = new VoiceSession({
       line: {
@@ -473,7 +473,7 @@ describe("voice session with a slow answer", () => {
     c.session.stop();
   });
 
-  it("takes turns with several fillers, and makes each of them once", async () => {
+  it("does not say the same filler twice in a row, and makes each of them once", async () => {
     const c = new Call({ filler: ["Okay.", "Let me see."] });
     c.answer = async function* () { await later(3000); yield "Here it is, all done."; };
     await c.begin();
@@ -482,8 +482,67 @@ describe("voice session with a slow answer", () => {
       await c.say("Find me a table.");
       await c.run(9000);
     }
-    expect(heard(c).slice(1)).toEqual(["Okay. Here it is, all done.", "Let me see. Here it is, all done.", "Okay. Here it is, all done."]);
+    const [a, b, d] = heard(c).slice(1);
+    expect([a, b].sort()).toEqual(["Let me see. Here it is, all done.", "Okay. Here it is, all done."]);
+    expect(d).toBe(a);
     expect(c.spoken.filter((t) => t === "Okay.")).toHaveLength(1);
+    c.session.stop();
+  });
+
+  it("separates thinking from looking something up", async () => {
+    const c = new Call({ filler: { thinking: "Hmm.", tool: ["Let me check that.", "I am looking it up."], afterMs: 1500 } });
+    c.answer = async function* () { await later(1000); yield "Here it is, all done."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Find me a table.");
+    await c.run(6000);
+    expect(heard(c).at(-1)).toBe("Here it is, all done.");
+    c.answer = async function* () { await later(3000); yield "Here it is, all done."; };
+    await c.say("Find me a table.");
+    await c.run(9000);
+    expect(heard(c).at(-1)).toBe("Hmm. Here it is, all done.");
+    // Two tools in one answer: only the first one is announced.
+    c.answer = async function* (r) { await later(2500); await r.onTool?.(); await later(2500); await r.onTool?.(); await later(2500); yield "It is free for you."; };
+    await c.say("Is it free?");
+    await c.run(14_000);
+    expect(heard(c).at(-1)).toMatch(/^Hmm\. (Let me check that|I am looking it up)\. It is free for you\.$/);
+    c.session.stop();
+  });
+
+  it("keeps fillers in the transcript, but not in what the model remembers", async () => {
+    const c = new Call({ filler: "One moment, please." });
+    c.answer = async function* () { await later(3000); yield "Here it is, all done."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Find me a table.");
+    await c.run(9000);
+    // Cut in while only the filler was heard.
+    await c.say("And a second one.");
+    await c.run(2600);
+    await c.say("No, wait, stop that.");
+    await c.run(9000);
+    expect(heard(c).filter((t) => t.startsWith("One moment")).length).toBeGreaterThanOrEqual(3);
+    const told = c.thinks.at(-1)!.messages;
+    expect(told.map((m) => m.content).join("|")).not.toContain("One moment");
+    expect(told.filter((m) => m.role === "assistant").map((m) => m.content)).toEqual(["Hello there.", "Here it is, all done."]);
+    expect(told.every((m) => m.content)).toBe(true);
+    expect(c.timings.map((t) => t.answerMs === null)).toEqual([false, true, false]);
+    c.session.stop();
+  });
+
+  it("tells a filler from the answer in the timing", async () => {
+    const c = new Call({ filler: "One moment, please." });
+    c.answer = async function* () { await later(4000); yield "Here it is, all done."; };
+    await c.begin();
+    await c.run(1500);
+    await c.say("Find me a table.");
+    await c.run(9000);
+    expect(c.timings).toHaveLength(1);
+    const t = c.timings[0]!;
+    expect(t.filler).toBe(true);
+    expect(t.totalMs).toBeLessThan(2500);
+    expect(t.answerMs).toBeGreaterThan(4000);
+    expect(Math.abs(t.listenMs + t.thinkMs + t.speakMs - t.answerMs!)).toBeLessThanOrEqual(3);
     c.session.stop();
   });
 
@@ -512,6 +571,7 @@ describe("voice session with a slow answer", () => {
     expect(c.timings).toHaveLength(1);
     const t = c.timings[0]!;
     expect(t.totalMs).toBeGreaterThan(1000);
+    expect(t).toMatchObject({ filler: false, answerMs: t.totalMs });
     expect(Math.abs(t.listenMs + t.thinkMs + t.speakMs - t.totalMs)).toBeLessThanOrEqual(3);
     c.session.stop();
   });

@@ -200,16 +200,21 @@ await agent.start();
 - `llm`, `stt` and `tts` also take a list, such as `stt: [groq, openai]`. When one provider fails or hangs, the next one answers. The voice from the settings belongs to the first `tts`; give the others their own voice.
 - Rules, voice and behaviour can be changed in the dashboard (**AI agents**) without a deploy. Dashboard rules have priority over `instructions` and `context`.
 - Pauses, interruptions, background noise, several messages in a row, retries and duplicate events are handled for you.
-- Calls that feel like a phone call need a quick first word. Give calls a fast model, or the same model with little reasoning, and a short sentence for answers that take longer:
+- Calls that feel like a phone call need a quick first word. Give calls a fast model, or the same model with little reasoning, and something short to say when an answer takes longer:
 
   ```ts
   calls: {
-    llm: fastModel,                              // default: `llm`
-    filler: ["One moment, please.", "Let me see."], // take turns, made in advance, play at once
+    llm: fastModel,                       // default: `llm`
+    filler: {                             // made in advance, plays at once, never the same twice in a row
+      thinking: ["Hmm.", "Okay."],        // the answer takes longer than `afterMs`
+      tool: ["Let me check that."],       // a tool starts and nothing was said yet
+      afterMs: 1200,                      // default: 700
+    },
   }
   ```
 
-  Run the agent on a server with a fast connection to your providers. `agent.on("call_turn", (t) => console.log(t.totalMs, t.sttMs, t.thinkMs, t.speakMs))` shows which step makes callers wait.
+  Run the agent on a server with a fast connection to your providers. `agent.on("call_turn", (t) => console.log(t.totalMs, t.answerMs, t.sttMs, t.thinkMs, t.speakMs))` shows which step makes callers wait. `totalMs` ends at the first sound, `answerMs` at the first sound of the answer itself: a filler hides a slow model from the first, not from the second.
+- Speech recognition gets names and mixed languages right more often when it knows them. Fields for the provider go into `body`, and a list becomes repeated form fields: `stt: { baseUrl, model, apiKey, body: { keywords: ["ByoTalk"], languages: ["hi", "en"] } }`.
 - `agent.pause(conversationId)` hands a conversation to a person; `agent.resume(conversationId)` gives it back.
 - `agent.handleWebhook(rawBody, headers)` answers chat from a serverless function.
 - [`examples/ai-support/`](examples/ai-support/) is a complete web app: chat, calls, customer context and a tool.

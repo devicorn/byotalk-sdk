@@ -68,7 +68,7 @@ export interface OpenAICompatible {
   model: string;
   apiKey?: string;
   headers?: Record<string, string>;
-  /** Extra fields for the request body, e.g. `{ temperature: 0.3 }`. */
+  /** Extra fields for the request body, e.g. `{ temperature: 0.3 }`. For speech to text, a list becomes repeated fields: `{ keywords: ["ByoTalk"] }`. */
   body?: Record<string, unknown>;
 }
 

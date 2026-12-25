@@ -34,15 +34,35 @@ export interface ThinkRequest {
   onTool?: () => Promise<boolean>;
 }
 
+/** What the agent says while the caller waits for the answer. */
+export interface FillerOptions {
+  /** While the model thinks: short sounds such as "Hmm." or "Okay." One is said when the answer takes longer than `afterMs`. */
+  thinking?: string | string[];
+  /** When a tool starts and nothing of the answer was said yet, for example "Let me check that for you." */
+  tool?: string | string[];
+  /** How long the caller waits before a `thinking` filler. Default: 700. */
+  afterMs?: number;
+}
+
+/** A sentence, or several to choose from, for both cases. Or separate ones for thinking and for tools. */
+export type Filler = string | string[] | FillerOptions;
+
 /** Where the time between the end of a question and the start of its answer went, in milliseconds. */
 export interface TurnTiming {
-  /** From the last word of the caller to the first sound of the agent. */
+  /** From the last word of the caller to the first sound of the agent, a filler included. */
   totalMs: number;
+  /**
+   * From the last word of the caller to the first sound of the answer itself: `listenMs`, `thinkMs` and `speakMs` together.
+   * `null` when the caller heard only a filler, because they spoke again or the call ended.
+   */
+  answerMs: number | null;
+  /** The caller heard a filler first. */
+  filler: boolean;
   /** From the last word until the turn was over: the pause, and speech to text if it took longer. */
   listenMs: number;
   /** The last request to speech to text. It usually runs during the pause. */
   sttMs: number;
-  /** From the end of the turn to the first sentence of the model. */
+  /** From the end of the turn to the first sentence of the model. A filler does not count. */
   thinkMs: number;
   /** From the first sentence to its first sound. */
   speakMs: number;
@@ -61,8 +81,8 @@ export interface VoiceOptions {
   /** Earlier chat messages of the same conversation. */
   history: AgentMessage[];
   detector?: () => VoiceDetector;
-  /** Said once when an answer takes long, for example "One moment, please." Several take turns. */
-  filler?: string | string[];
+  /** Said when an answer takes long, for example "One moment, please." */
+  filler?: Filler;
   /** Sound of fixed sentences, shared by the calls of an agent. */
   sounds?: SoundCache;
   onTurn?: (timing: TurnTiming, user: AgentUser) => void;
@@ -141,6 +161,29 @@ interface Listener {
   falseAlarms: number;
 }
 
+/** What a reply said: everything, and the part that is not a filler. */
+interface Said {
+  all: string;
+  answer: string;
+}
+
+const wordsOf = (parts: Pick<Segment, "text" | "filler">[]): Said => {
+  const join = (p: typeof parts) => p.map((s) => s.text).join(" ");
+  return { all: join(parts), answer: join(parts.filter((s) => !s.filler)) };
+};
+
+export const fillersOf = (f: Filler | undefined): Fillers => {
+  const o: FillerOptions = typeof f === "string" || Array.isArray(f) ? { thinking: f, tool: f } : (f ?? {});
+  const list = (x: string | string[] | undefined) => [x ?? []].flat().map((t) => speakable(t)).filter(Boolean);
+  return { thinking: list(o.thinking), tool: list(o.tool), afterMs: o.afterMs ?? FILLER_MS };
+};
+
+interface Fillers {
+  thinking: string[];
+  tool: string[];
+  afterMs: number;
+}
+
 /** One reply: its sentences, their sound, and how far it was played. */
 class Reply {
   /** Who is answered: tools and context act for this person, whoever speaks meanwhile. */
@@ -153,7 +196,7 @@ class Reply {
   failed = false;
   endCall = false;
   greeting = false;
-  timing: { spokeUntil: number; over: number; sttMs: number; text?: number } | null = null;
+  timing: { spokeUntil: number; over: number; sttMs: number; text?: number; first?: number; filler?: boolean } | null = null;
   /** Set while playback is stopped because somebody talks. */
   held = false;
   clearing: Promise<void> | null = null;
@@ -175,9 +218,14 @@ class Reply {
   }
 
   add(text: string, filler = false): void {
-    if (this.timing) this.timing.text ??= performance.now();
+    if (this.timing && !filler) this.timing.text ??= performance.now();
     this.segments.push({ text, frames: [], done: false, filler });
     this.poke();
+  }
+
+  /** The sound that `next` returned last belongs to a filler. */
+  get filling(): boolean {
+    return this.segments[this.segment]?.filler === true;
   }
 
   next(): Int16Array | null {
@@ -212,21 +260,22 @@ class Reply {
     return this.closed && this.segment >= this.segments.length - 1 && /[?？؟]["'”’)]*$/.test(this.segments.at(-1)?.text ?? "");
   }
 
-  text(): string {
-    return this.segments.map((s) => s.text).join(" ");
+  /** What was said, and the part of it that is an answer: a model that reads its own fillers starts to write them. */
+  text(): Said {
+    return wordsOf(this.segments);
   }
 
-  heard(): string {
-    const out = this.segments.slice(0, this.segment).map((s) => s.text);
+  heard(): Said {
+    const out = this.segments.slice(0, this.segment).map(({ text, filler }) => ({ text, filler }));
     const s = this.segments[this.segment];
     if (s && this.frame) {
       // Speech takes about 65 ms per character. Used while the length of the sentence is not known yet.
       const total = s.done ? s.frames.length : Math.max(s.frames.length, (s.text.length * 65) / FRAME_MS);
       const w = s.text.split(" ");
       const n = Math.floor((w.length * this.frame) / total);
-      if (n) out.push(w.slice(0, n).join(" "));
+      if (n) out.push({ text: w.slice(0, n).join(" "), filler: s.filler });
     }
-    return out.join(" ");
+    return wordsOf(out);
   }
 
   /** Resolves when `ready` holds, rejects when the reply is dropped. */
@@ -293,13 +342,13 @@ export class VoiceSession {
   private n = 0;
   private readonly controller = new AbortController();
   private readonly sounds: SoundCache;
-  private readonly fillers: string[];
-  private filled = 0;
+  private readonly fillers: Fillers;
+  private lastFiller = "";
 
   constructor(private readonly o: VoiceOptions) {
     this.history = [...o.history];
     this.sounds = o.sounds ?? new SoundCache();
-    this.fillers = [o.filler ?? []].flat().map((f) => speakable(f)).filter(Boolean);
+    this.fillers = fillersOf(o.filler);
   }
 
   /** Starts listening. With `caller`, the greeting is prepared at once, so that it is ready when the call has connected. */
@@ -364,7 +413,8 @@ export class VoiceSession {
     this.reply = null;
     if (r) {
       r.controller.abort();
-      this.said(r.heard(), true);
+      this.reportUnanswered(r);
+      this.agentSaid(r.heard(), true);
     }
   }
 
@@ -533,7 +583,8 @@ export class VoiceSession {
     await r.clearing;
     if (this.reply !== r) return;
     this.reply = null;
-    this.said(r.heard(), true);
+    this.reportUnanswered(r);
+    this.agentSaid(r.heard(), true);
   }
 
   private tick(): void {
@@ -573,16 +624,40 @@ export class VoiceSession {
   private report(r: Reply, now: number): void {
     const t = r.timing;
     if (!t || !r.user) return;
+    t.first ??= now;
+    t.filler ||= r.filling;
+    if (!r.filling) this.tellTiming(r, now, true);
+  }
+
+  /** Only a filler was heard. These are the slowest turns: they must not be missing from the report. */
+  private reportUnanswered(r: Reply): void {
+    if (r.timing?.first !== undefined) this.tellTiming(r, performance.now(), false);
+  }
+
+  private tellTiming(r: Reply, now: number, answered: boolean): void {
+    const t = r.timing!;
     r.timing = null;
     const text = t.text ?? now;
-    const [totalMs, listenMs, sttMs, thinkMs, speakMs] = [now - t.spokeUntil, t.over - t.spokeUntil, t.sttMs, text - t.over, now - text].map(Math.round) as [number, number, number, number, number];
-    this.o.onTurn?.({ totalMs, listenMs, sttMs, thinkMs, speakMs }, r.user);
+    const ms = Math.round;
+    this.o.onTurn?.(
+      {
+        totalMs: ms(t.first! - t.spokeUntil),
+        answerMs: answered ? ms(now - t.spokeUntil) : null,
+        filler: t.filler === true,
+        listenMs: ms(t.over - t.spokeUntil),
+        sttMs: ms(t.sttMs),
+        thinkMs: ms(text - t.over),
+        speakMs: ms(now - text),
+      },
+      r.user!,
+    );
   }
 
   private finish(r: Reply): void {
     this.reply = null;
     this.lastReplyAt = performance.now();
-    this.said(r.text(), false);
+    this.reportUnanswered(r);
+    this.agentSaid(r.text(), false);
     if (!r.failed) this.failures = 0;
     if (r.endCall || this.failures >= MAX_FAILURES) return this.o.line.hangUp();
     const [waiting] = this.queued.values();
@@ -671,16 +746,25 @@ export class VoiceSession {
     this.o.onError(e);
   }
 
+  /** Any of them, but not the one that was said last. */
+  private pick(from: string[]): string {
+    const others = from.filter((t) => t !== this.lastFiller);
+    return (this.lastFiller = others[Math.floor(Math.random() * others.length)] ?? from[0]!);
+  }
+
   private async write(r: Reply, how: { say?: string; instead?: string }): Promise<void> {
     const add = (sentence: string) => {
       const text = speakable(sentence);
       if (!r.closed && /[\p{L}\p{N}]/u.test(text)) r.add(text);
     };
     // `instead` is set when nobody asked anything: the greeting, a check-in or the goodbye.
-    const fill = () => {
-      if (how.instead === undefined && this.fillers.length && !r.segments.length && !r.closed && !r.signal.aborted) r.add(this.fillers[this.filled++ % this.fillers.length]!, true);
+    let filled = "";
+    const fill = (from: string[]) => {
+      // After "Hmm." the caller can still hear what the agent is doing, but never the same kind of sentence twice.
+      if (how.instead !== undefined || !from.length || r.answered || from.includes(filled) || r.closed || r.signal.aborted) return;
+      r.add((filled = this.pick(from)), true);
     };
-    const slow = how.say === undefined && r.user && !r.greeting ? setTimeout(fill, FILLER_MS) : undefined;
+    const slow = how.say === undefined && r.user && !r.greeting ? setTimeout(() => !filled && fill(this.fillers.thinking), this.fillers.afterMs) : undefined;
     try {
       this.settings = await this.o.settings();
       const chunker = new SentenceChunker();
@@ -689,7 +773,7 @@ export class VoiceSession {
       } else {
         const onTool = async () => {
           for (const s of chunker.flush()) add(s);
-          fill();
+          fill(this.fillers.tool);
           return true;
         };
         const req = { onTool, messages: this.history.slice(-HISTORY_LIMIT), user: r.user!, asker: this.o.group ? this.speakers.label(r.user!) : undefined, signal: r.signal, endCall: () => void (r.endCall = true) };
@@ -802,7 +886,7 @@ export class VoiceSession {
 
   private isFixed(text: string): boolean {
     const fallback = this.settings.fallback?.trim() || FALLBACK;
-    return this.fillers.includes(text) || text === speakable(fallback) || [this.settings.greeting ?? "", fallback].some((t) => sentences(t).includes(text));
+    return this.fillers.thinking.includes(text) || this.fillers.tool.includes(text) || text === speakable(fallback) || [this.settings.greeting ?? "", fallback].some((t) => sentences(t).includes(text));
   }
 
   private async prepare(): Promise<void> {
@@ -811,7 +895,7 @@ export class VoiceSession {
     if (this.opening && greeting.length) await this.opening.reply.until(() => false).catch(() => {});
     await this.make(greeting);
     await this.prepareFallback();
-    await this.make(this.fillers);
+    await this.make([...new Set([...this.fillers.thinking, ...this.fillers.tool])]);
   }
 
   private async make(texts: string[]): Promise<void> {
@@ -844,12 +928,17 @@ export class VoiceSession {
     return note;
   }
 
-  private said(text: string, interrupted: boolean, user?: AgentUser): AgentMessage {
+  private agentSaid(said: Said, interrupted: boolean): void {
+    this.said(said.all, interrupted, undefined, said.answer);
+  }
+
+  /** `remembered` is what the model reads later, when that is not everything. */
+  private said(text: string, interrupted: boolean, user?: AgentUser, remembered = text): AgentMessage {
     const mark = interrupted ? { interrupted } : {};
     if (text) this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark });
-    const content = user && this.o.group ? this.speakers.line(user, text) : text;
+    const content = user && this.o.group ? this.speakers.line(user, text) : remembered;
     const turn: AgentMessage = { id: `turn-${++this.n}`, role: user ? "user" : "assistant", content, ...mark };
-    if (text) this.history.push(turn);
+    if (remembered) this.history.push(turn);
     return turn;
   }
 }
