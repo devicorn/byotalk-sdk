@@ -22,11 +22,11 @@ repositories { google(); mavenCentral(); maven("https://jitpack.io") }
 
 // build.gradle.kts
 dependencies {
-    implementation("com.github.devicorn.byotalk-sdk:byotalk-android:v0.9.0")
+    implementation("com.github.devicorn.byotalk-sdk:byotalk-android:v0.10.0")
 }
 ```
 
-On a plain JVM, use the core client alone: `com.github.devicorn.byotalk-sdk:byotalk:v0.9.0`.
+On a plain JVM, use the core client alone: `com.github.devicorn.byotalk-sdk:byotalk:v0.10.0`.
 
 The Android helpers need no setup of their own. The app needs `android.permission.INTERNET` (the helper module declares it, plus `ACCESS_NETWORK_STATE`).
 
