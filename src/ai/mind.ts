@@ -3,7 +3,7 @@ import type { ChatServer } from "../server/index.js";
 import { alternate } from "./brain.js";
 import { guard, IDLE_TIMEOUT_MS, TEXT_TIMEOUT_MS, TimeoutError, within } from "./flow.js";
 import { buildSystem } from "./prompt.js";
-import { withoutThinking } from "./text.js";
+import { withoutLeadIn, withoutThinking } from "./text.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentTool, type AgentUser, type Brain, type MaybePromise, type ToolContext, type TurnInfo } from "./types.js";
 
 /** Per person or per conversation, computed for every answer. */
@@ -138,6 +138,8 @@ export interface MindOptions {
   instructions: string;
   context: ContextSource | undefined;
   settings: Partial<AgentSettings>;
+  /** Calls say a filler when a tool starts. */
+  toolFiller?: boolean;
   /** Voices the TTS provider knows. Empty: not told. */
   voices: ReadonlySet<string>;
   onError: (e: AgentError) => void;
@@ -246,11 +248,13 @@ export class Mind {
       settings,
       context: this.o.instructions,
       userContext,
+      toolFiller: this.o.toolFiller,
       toolResults: this.remembered(info).map((t) => (info.channel === "chat" ? `${ago(now - t.at)}: ${t.text}` : t.text)),
       mayHaveActed: (this.o.tools.length > 0 || !brain.tools) && messages.some((m) => m.role === "assistant"),
     });
     let running = 0;
     let usedTool = false;
+    let toolsRun = 0;
     let silent = false;
     const toolContext = (s: AbortSignal): ToolContext => ({
       ...info,
@@ -273,6 +277,7 @@ export class Mind {
       execute: async (args, ctx) => {
         let started = false;
         running++;
+        toolsRun++;
         usedTool = true;
         try {
           if (r.onTool && !(await r.onTool())) {
@@ -305,7 +310,9 @@ export class Mind {
         const busy = () => running > 0;
         const model = (s: AbortSignal) => brain.stream({ ...info, system, messages, tools, toolContext: toolContext(s), signal: s });
         const source = (s: AbortSignal) => withoutThinking(guard(model, { signal: s, ms: IDLE_TIMEOUT_MS, busy }));
-        for await (const text of guard(source, { signal, ms: TEXT_TIMEOUT_MS[info.channel], busy })) {
+        const spoken = guard(source, { signal, ms: TEXT_TIMEOUT_MS[info.channel], busy });
+        const quiet = info.channel === "voice" && this.o.toolFiller;
+        for await (const text of quiet ? withoutLeadIn(spoken, { tools: () => toolsRun, keep: () => silent }) : spoken) {
           any ||= text.trim() !== "";
           yield text;
         }

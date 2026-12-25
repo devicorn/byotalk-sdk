@@ -171,3 +171,38 @@ describe("what tools returned earlier", () => {
     expect(await slow.ask("and?")).toContain("may still have taken effect");
   });
 });
+
+describe("a sentence before a tool", () => {
+  const ask = async (o: { channel?: "chat" | "voice"; toolFiller?: boolean; ends?: boolean }) => {
+    const { channel = "voice", toolFiller = true, ends = false } = o;
+    const brain: Brain = {
+      kind: "byotalk-llm",
+      name: "m",
+      tools: true,
+      async *stream(r) {
+        yield ends ? "Goodbye." : "Let me check.";
+        yield "";
+        await r.tools[0]!.execute({}, r.toolContext);
+        if (!ends) yield " It is free.";
+      },
+    };
+    const tool: AgentTool = { name: "t", description: "", parameters: { type: "object", properties: {} }, execute: (_, ctx) => (ends ? ctx.endCall?.() : "free") };
+    const server = { request: async () => ({ settings: {} }) } as unknown as ChatServer;
+    const mind = new Mind({ server, agentId: "ai", name: () => "Mia", brain, toolFiller, tools: [tool], instructions: "", context: undefined, settings: {}, voices: new Set(), onError: () => {} });
+    const info = { channel, agentId: "ai", conversationId: "c1", user: { id: "u1", name: "Asha", metadata: {} } };
+    let out = "";
+    for await (const t of mind.reply({ info, group: false, messages: [{ id: "m1", role: "user", content: "hi" }], signal: new AbortController().signal, pause: async () => {}, endCall: () => {} })) out += t;
+    return out;
+  };
+
+  it("is left out of a call that has a filler for tools", async () => {
+    expect(await ask({})).toBe(" It is free.");
+  });
+  it("stays in chats, and in calls without such a filler", async () => {
+    expect(await ask({ channel: "chat" })).toBe("Let me check. It is free.");
+    expect(await ask({ toolFiller: false })).toBe("Let me check. It is free.");
+  });
+  it("stays when the tool ends the call", async () => {
+    expect(await ask({ ends: true })).toBe("Goodbye.");
+  });
+});
