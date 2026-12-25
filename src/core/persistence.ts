@@ -10,6 +10,27 @@ export function memoryPersistence(): PersistenceAdapter {
   };
 }
 
+/** Storage that fails (full, locked, broken) must not stop the connection. `delete` still reports: sign-out has to know. */
+export function safePersistence(p: PersistenceAdapter): PersistenceAdapter {
+  return {
+    get: async (k) => {
+      try {
+        return await p.get(k);
+      } catch {
+        return null;
+      }
+    },
+    set: async (k, v) => {
+      try {
+        await p.set(k, v);
+      } catch {
+        /* keep running in memory */
+      }
+    },
+    delete: async (k) => p.delete(k),
+  };
+}
+
 /** Browser localStorage adapter (per-origin, per-user keys are namespaced by the SDK). */
 export function localStoragePersistence(storage: Storage = globalThis.localStorage): PersistenceAdapter {
   return {

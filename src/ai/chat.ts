@@ -112,6 +112,13 @@ function contentOf(m: ServerMessage): string {
 }
 
 const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * Whether the agent treats a conversation as a group. A group whose only other member is one person is a one-to-one
+ * talk (apps often make one such group per topic): the agent answers every message there and greets on calls.
+ */
+export const isGroup = (c: Pick<ServerConversation, "type" | "members">, agentId: string) =>
+  c.type === "group" && (!c.members || c.members.filter((m) => m.userId !== agentId).length !== 1);
+
 export const mentions = (text: string, name: string) => new RegExp(`(?<![\\p{L}\\p{N}_])${escaped(name)}(?![\\p{L}\\p{N}_])`, "iu").test(text);
 
 /** The same id for the same answer: a retry or a second process cannot send it twice. */
@@ -403,7 +410,7 @@ export class ChatEngine {
       server.messages.list(cid, { limit: Math.max(MIN_LISTED, this.o.historyLimit) }),
     ]);
     const { type, members, metadata } = conversation;
-    const group = type === "group";
+    const group = isGroup(conversation, agentId);
     if (!settings.chatEnabled || type === "livestream" || (group && this.o.groups === "never")) return null;
     if (metadata?.[PAUSED] === true && !o.handedOver) return null;
     if (members && !members.some((m) => m.userId === agentId)) return null;

@@ -6,8 +6,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { NativeModules } = vi.hoisted(() => ({ NativeModules: {} as Record<string, unknown> }));
-vi.mock("react-native", () => ({ NativeModules }));
+const { NativeModules, device, render, registerHeadlessTask } = vi.hoisted(() => ({
+  registerHeadlessTask: vi.fn(),
+  render: vi.fn(),
+  NativeModules: {} as Record<string, unknown>,
+  device: { emit: (_state: unknown) => {} },
+}));
+vi.mock("react-native", () => ({
+  NativeModules,
+  Platform: { OS: "android" },
+  AppRegistry: { registerHeadlessTask },
+  DeviceEventEmitter: { addListener: (_name: string, f: (state: unknown) => void) => void (device.emit = f) },
+}));
+// Hooks outside a component: enough to see that a change asks for a new render.
+vi.mock("react", async (original) => ({
+  ...(await original<object>()),
+  useReducer: () => [0, render],
+  useEffect: (f: () => void) => void f(),
+}));
 
 const root = join(import.meta.dirname, "../..");
 const pkg = join(root, "packages/react-native-calls");
@@ -31,6 +47,127 @@ describe("createCalls", () => {
     createCalls(chat, { WebSocket: class {} as never });
     expect(calls.devices()).toBe(mediaDevices);
     expect(registerGlobals).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sound output", () => {
+  const native = { update: vi.fn(), setRoute: vi.fn(), stop: vi.fn() };
+  type Handler = (arg?: unknown) => void;
+  const emitter = () => {
+    const handlers: Record<string, Handler[]> = {};
+    return {
+      on: (event: string, f: Handler) => void (handlers[event] ??= []).push(f),
+      emit: (event: string, arg?: unknown) => handlers[event]?.forEach((f) => f(arg)),
+    };
+  };
+  const fakeCall = (state = "connecting") => {
+    const call = { ...emitter(), state, participants: [] as object[], localMedia: { audioTrack: {} as object | null } };
+    const change = (next: Partial<typeof call>) => {
+      Object.assign(call, next);
+      call.emit("participants");
+      if (call.state === "ended") call.emit("ended");
+    };
+    return { call, change };
+  };
+  const setup = async (audio: "auto" | "speaker" | "earpiece" | "off" = "auto") => {
+    const lib = await import("../../packages/react-native-calls/src/audio.js");
+    const calls = emitter();
+    lib.manageAudio(calls as never, audio);
+    return { ...lib, add: (c: ReturnType<typeof fakeCall>) => (calls.emit("call", c.call), c) };
+  };
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    NativeModules.ByotalkCalls = native;
+  });
+
+  it("starts with the call, follows video, ignores other changes, and stops once", async () => {
+    const { change } = (await setup()).add(fakeCall());
+    expect(native.update.mock.lastCall).toEqual([false, false, true]);
+    change({ state: "connected" });
+    change({});
+    expect(native.update).toHaveBeenCalledTimes(1);
+    change({ participants: [{ videoTrack: {} }] });
+    expect(native.update.mock.lastCall).toEqual([true, true, true]);
+    change({ participants: [{ screenTrack: {} }] });
+    change({ participants: [{}] });
+    expect(native.update.mock.lastCall).toEqual([false, false, true]);
+    expect(native.update).toHaveBeenCalledTimes(3);
+    change({ state: "ended" });
+    expect(native.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers the task that keeps JavaScript timers alive in the background: once, and it does not end by itself", async () => {
+    const lib = await setup();
+    lib.manageAudio(emitter() as never, "auto");
+    expect(registerHeadlessTask).toHaveBeenCalledTimes(1);
+    const [name, provider] = registerHeadlessTask.mock.calls[0]!;
+    expect(name).toBe("ByotalkCall");
+    expect(readFileSync(join(pkg, "android/src/main/java/com/byotalk/calls/CallsModule.java"), "utf8")).toContain(`"${name}"`);
+    const ended = await Promise.race([provider()().then(() => true), new Promise((r) => setTimeout(() => r(false), 20))]);
+    expect(ended).toBe(false);
+  });
+
+  it("leaves the sound alone while a call rings, also when it is never answered", async () => {
+    const t = await setup();
+    const missed = t.add(fakeCall("incoming"));
+    missed.change({ state: "ended" });
+    const answered = t.add(fakeCall("incoming"));
+    expect(native.update).not.toHaveBeenCalled();
+    expect(native.stop).not.toHaveBeenCalled();
+    answered.change({ state: "connecting", localMedia: { audioTrack: null } });
+    expect(native.update.mock.lastCall).toEqual([false, false, false]);
+    answered.change({ state: "incoming" }); // the microphone was refused
+    expect(native.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the sound of the running call when another call rings and ends", async () => {
+    const t = await setup();
+    t.add(fakeCall());
+    t.add(fakeCall("incoming")).change({ state: "ended" });
+    expect(native.update).toHaveBeenCalledTimes(1);
+    expect(native.stop).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["speaker", [], true],
+    ["earpiece", [{ videoTrack: {} }], false],
+  ] as const)("audio: %s decides the output, not the video", async (audio, participants, speaker) => {
+    (await setup(audio)).add(fakeCall()).change({ participants: [...participants] });
+    expect(native.update.mock.lastCall![0]).toBe(speaker);
+  });
+
+  it("takes a choice only during a call, and forgets the output afterwards", async () => {
+    const t = await setup();
+    t.setAudioRoute("speaker");
+    expect(native.setRoute).not.toHaveBeenCalled();
+    const { change } = t.add(fakeCall());
+    t.setAudioRoute("speaker");
+    t.setAudioRoute(null);
+    expect(native.setRoute.mock.calls).toEqual([["speaker"], [null]]);
+
+    const shown = () => {
+      const { route, routes } = t.useCallAudio();
+      return { route, routes };
+    };
+    shown();
+    render.mockClear();
+    device.emit({ route: "speaker", routes: ["speaker", "earpiece"] });
+    expect(render).toHaveBeenCalled();
+    expect(shown()).toEqual({ route: "speaker", routes: ["speaker", "earpiece"] });
+    change({ state: "ended" });
+    device.emit({ route: "earpiece", routes: ["earpiece"] }); // late
+    expect(shown()).toEqual({ route: null, routes: [] });
+  });
+
+  it('does nothing with "off", or in an app build without the native module', async () => {
+    (await setup("off")).add(fakeCall());
+    delete NativeModules.ByotalkCalls;
+    const t = await setup();
+    t.add(fakeCall()).change({ state: "ended" });
+    t.setAudioRoute("speaker");
+    expect(native.update).not.toHaveBeenCalled();
   });
 });
 

@@ -1,7 +1,8 @@
 // Message window per conversation: confirmed messages ordered by seq, pending sends after them in local
-// order; at most 500 messages kept (docs/09-SDK-DESIGN.md §4.3).
+// order; at most 500 messages kept, more only when the user pages back (docs/09-SDK-DESIGN.md §4.3).
 import type { ChatError } from "./errors.js";
 import type { Message, Unsubscribe } from "./types.js";
+import { callAll } from "./util.js";
 
 const WINDOW = 500;
 
@@ -9,6 +10,9 @@ export class MessageStore {
   private list: Message[] = [];
   private subs = new Set<(items: readonly Message[]) => void>();
   private scheduled = false;
+  private limit = WINDOW;
+  /** The oldest messages were dropped to keep the window small: the server has messages before `oldestSeq`. */
+  trimmed = false;
 
   get items(): readonly Message[] {
     return this.list;
@@ -27,7 +31,7 @@ export class MessageStore {
     this.scheduled = true;
     queueMicrotask(() => {
       this.scheduled = false;
-      for (const cb of [...this.subs]) cb(this.list);
+      callAll(this.subs, this.list);
     });
   }
 
@@ -38,7 +42,10 @@ export class MessageStore {
       if (b.seq !== null) return 1;
       return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
     });
-    if (this.list.length > WINDOW) this.list.splice(0, this.list.length - WINDOW);
+    if (this.list.length > this.limit) {
+      this.list.splice(0, this.list.length - this.limit);
+      this.trimmed = true;
+    }
   }
 
   get(id: string) {
@@ -63,11 +70,16 @@ export class MessageStore {
     this.changed();
   }
 
-  upsertMany(ms: Message[]) {
+  /** `older`: a page the user scrolled back to. The window grows for it, or it would be dropped again at once. */
+  upsertMany(ms: Message[], older = false) {
     for (const m of ms) {
       const i = this.list.findIndex((x) => x.id === m.id && x.id !== null);
       if (i < 0) this.list.push(m);
       else if (this.list[i]!.version <= m.version) this.list[i] = { ...m, clientMsgId: this.list[i]!.clientMsgId ?? m.clientMsgId };
+    }
+    if (older) {
+      this.limit = Math.max(this.limit, this.list.length);
+      this.trimmed = false;
     }
     this.sort();
     this.changed();
@@ -127,6 +139,8 @@ export class MessageStore {
 
   clear() {
     this.list = this.list.filter((m) => m.id === null); // keep unsent messages
+    this.limit = WINDOW;
+    this.trimmed = false;
     this.changed();
   }
 

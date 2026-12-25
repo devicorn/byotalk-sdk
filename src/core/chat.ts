@@ -3,12 +3,12 @@ import { SDK_VERSION } from "./version.js";
 import { AuthManager, SECRET_KEY_MESSAGE, type TokenSource } from "./auth.js";
 import { Conversation, toMessage, type ServerConversation, type ServerMessage } from "./conversation.js";
 import { ChatError } from "./errors.js";
-import { memoryPersistence } from "./persistence.js";
+import { memoryPersistence, safePersistence } from "./persistence.js";
 import { RestClient } from "./rest.js";
 import { Transport, type WebSocketCtor } from "./transport.js";
 import type { ConnectionState, ConversationSummary, Json, Message, Page, PersistenceAdapter, Presence, SearchHit, Unsubscribe, WireData, WireFrame } from "./types.js";
 import { UnreadTracker, type PreviewMode, type UnreadConversation, type UnreadState } from "./unread.js";
-import { backoffDelay, Emitter, path } from "./util.js";
+import { backoffDelay, callAll, Emitter, path } from "./util.js";
 import { Uploader } from "./uploader.js";
 
 export { SDK_VERSION };
@@ -129,8 +129,8 @@ class Outbox {
       // Retryable problems keep the message pending; it is resent after the next hello.
       if (ce.retryable || ce.code === "network" || ce.code === "timeout") {
         if (ce.code === "rate_limited" && ce.retryAfterMs) setTimeout(() => this.chat.transport.isOpen && void this.sendOne(e), ce.retryAfterMs);
-        // A timeout on a socket that stays open gets no hello to resend it: retry with backoff (same clientMsgId, the server dedupes).
-        else if (ce.code === "timeout") this.scheduleResend(e);
+        // On a socket that stays open no hello comes to resend it: retry with backoff (same clientMsgId, the server dedupes).
+        else if (ce.code !== "network") this.scheduleResend(e);
         return;
       }
       this.failed(e, ce);
@@ -173,7 +173,16 @@ class Outbox {
     }
   }
 
-  private async persist() {
+  /** Another user signed in: the old user's messages stay in persistence under the old user's key only. */
+  clear() {
+    for (const t of this.resendTimers.values()) clearTimeout(t);
+    const err = new ChatError({ code: "signed_out", type: "authentication", message: "Another user signed in" });
+    const waiters = [...this.waiters.values()];
+    for (const m of [this.resendTimers, this.attempts, this.entries, this.failedEntries, this.waiters]) m.clear();
+    for (const w of waiters) w.reject(err);
+  }
+
+  async persist() {
     if (!this.chat.userId) return;
     await this.chat.persistence.set(this.chat.key("outbox"), JSON.stringify([...this.entries.values()]));
   }
@@ -256,7 +265,7 @@ export class Chat {
       auth,
       WebSocket: WS,
     });
-    this.persistence = opts.persistence ?? memoryPersistence();
+    this.persistence = safePersistence(opts.persistence ?? memoryPersistence());
     this.outbox = new Outbox(this);
     this.receipts = new ReceiptBatcher(this);
     this.uploader = new Uploader(this.rest);
@@ -375,11 +384,19 @@ export class Chat {
       this.unreadLoad = null;
       this.baselined = false;
       this.wantBaseline = true;
+      this.outbox.clear();
+      for (const conv of this.convs.values()) conv.close();
+      this.convs.clear();
+      this.loading.clear();
+      this.summaries.clear();
+      this.live.clear();
+      this.notifySummaries(); // a watcher must not keep the previous user's list
     }
     this._userId = hello.userId;
     if (firstUser || this.syncCursor === null) {
       this.syncCursor = await this.persistence.get(this.key("cursor"));
       await this.outbox.load();
+      await this.outbox.persist(); // messages queued before the first hello had no user to be stored under
     }
     await this.loadUnread();
     // Own read receipts sent while this socket was down are lost: a watched badge re-confirms after every reconnect.
@@ -430,6 +447,8 @@ export class Chat {
       const conv = this.convs.get(c.id);
       if (conv && c.lastSeq > conv.lastSeq) await conv.catchUp().catch(() => {});
     }
+    // An earlier catch-up failed: the cursor is past those events, so this reply need not list the conversation.
+    for (const conv of this.convs.values()) if (conv.behind) void conv.catchUp().catch(() => {});
     const removed = new Set(r.removed);
     if (r.fullReload) {
       const listed = new Set(r.conversations.map((c) => c.id));
@@ -473,10 +492,10 @@ export class Chat {
         this.convs.get(f.d.cid)?.onTyping(f.d.userId, f.d.state);
         return;
       case "presence":
-        for (const w of this.presenceWatchers.values()) if (w.userIds.includes(f.d.userId)) w.cb(f.d);
+        callAll([...this.presenceWatchers.values()].filter((w) => w.userIds.includes(f.d.userId)).map((w) => w.cb), f.d);
         return;
       case "resync_required":
-        void this.convs.get(f.d.cid)?.resync();
+        this.convs.get(f.d.cid)?.resync().catch(() => {}); // it retries by itself
         return;
       case "resync_hint":
         void this.runSync().catch(() => {});
@@ -597,7 +616,7 @@ export class Chat {
       if (!this.summaryWatchers.size) return;
       const byId = this.tracker.get().byConversation;
       const list = [...this.summaries.values()].map((s) => this.withUnread(s, byId)).sort((a, b) => (a.lastActivityAt < b.lastActivityAt ? 1 : -1));
-      for (const cb of [...this.summaryWatchers]) cb(list);
+      callAll(this.summaryWatchers, list);
     });
   }
 
@@ -625,10 +644,8 @@ export class Chat {
   }
 
   private async materialize(c: ServerConversation): Promise<Conversation> {
-    const existing = this.convs.get(c.id);
+    const existing = this.loading.get(c.id) ?? this.convs.get(c.id);
     if (existing) return existing;
-    const inflight = this.loading.get(c.id);
-    if (inflight) return inflight;
     const p = (async () => {
       const conv = new Conversation(this, c);
       this.convs.set(c.id, conv);
@@ -667,7 +684,7 @@ export class Chat {
       return this.materialize(c);
     },
     get: async (id: string): Promise<Conversation> => {
-      const hit = this.convs.get(id);
+      const hit = this.loading.get(id) ?? this.convs.get(id); // a loading one has no messages or members yet
       if (hit) return hit;
       return this.materialize(await this.rest.request<ServerConversation>("GET", path`/v1/conversations/${id}`));
     },

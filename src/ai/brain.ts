@@ -220,7 +220,7 @@ function openaiCompatible(e: OpenAICompatible): Brain {
           }),
           signal: req.signal,
         });
-        if (!res.ok || !res.body) throw new AgentError("llm_failed", await failure("The LLM endpoint", res, e.apiKey));
+        if (!res.ok || !res.body) throw new AgentError("llm_failed", await failure("The LLM endpoint", res, e.apiKey), { cause: { status: res.status } });
         const events = /json/.test(res.headers.get("content-type") ?? "") ? [(await res.json()) as Rec] : sse(res.body);
         const msg = new StepMessage();
         for await (const ev of events) {

@@ -33,6 +33,9 @@ interface Pending {
 
 const OPEN = 1;
 const LIVENESS_MS = 60_000;
+/** Longest wait for the handshake, and then for the hello. */
+const CONNECT_MS = 15_000;
+const PROBE_MS = 5_000;
 
 export class Transport extends Emitter {
   state: ConnectionState = "disconnected";
@@ -48,7 +51,12 @@ export class Transport extends Emitter {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private lastFrameAt = 0;
+  /** A call is using the socket: React Native keeps it open in the background. */
+  busy = false;
   private authRefreshed = false;
+  private warnedAt = 0;
+  /** The token of the current socket. */
+  private token = "";
   private detachOnline: (() => void) | null = null;
   // True while open() waits for a token; openGen invalidates an open() that stop() or a newer open() superseded.
   private opening = false;
@@ -74,6 +82,7 @@ export class Transport extends Emitter {
     if (this.wanted) return;
     this.wanted = true;
     this.attempt = 0;
+    this.authRefreshed = false;
     this.watchOnline();
     this.open();
   }
@@ -94,16 +103,26 @@ export class Transport extends Emitter {
     this.setState("disconnected");
   }
 
-  /** Reconnect now (app foreground, network back): resets backoff. */
+  /** App foreground or network back: reconnects now (resets backoff), or checks that the open socket still works. */
   reconnectNow() {
-    if (!this.wanted || this.state === "failed") return;
-    if (this.state === "connected" || this.state === "syncing" || this.state === "connecting") return;
+    if (!this.wanted) return;
+    if (this.isOpen) return this.probe();
     // A token fetch or a socket handshake is already under way: a second open() would leak a socket.
     if (this.opening || this.ws) return;
     this.attempt = 0;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.open();
+  }
+
+  /** A network switch or a sleep can kill the socket without a close event. Any answer in time proves it is alive. */
+  private probe() {
+    const ws = this.ws;
+    const sentAt = Date.now();
+    // The server does not answer `hb`; live.leave is the cheapest frame that is always answered.
+    this.request("live.leave", { cid: "" }, PROBE_MS).catch((e: ChatError) => {
+      if (e.code === "timeout" && this.ws === ws && this.lastFrameAt < sentAt) this.dropDead(0);
+    });
   }
 
   request<T = WireData>(t: string, d: unknown, timeoutMs = 5_000): Promise<T> {
@@ -145,7 +164,7 @@ export class Transport extends Emitter {
   }
 
   private async open() {
-    if (!this.wanted || this.opening) return;
+    if (!this.wanted || this.opening || this.ws) return;
     const gen = ++this.openGen;
     this.opening = true;
     this.setState(this.attempt === 0 && this.state !== "reconnecting" ? "connecting" : "reconnecting");
@@ -172,7 +191,9 @@ export class Transport extends Emitter {
       return this.scheduleReconnect();
     }
     this.ws = ws;
+    this.token = token;
     this.hello = null;
+    this.lastFrameAt = Date.now();
     ws.onopen = () => {
       this.lastFrameAt = Date.now();
       ws.send(JSON.stringify({ t: "auth", d: { token } }));
@@ -234,10 +255,15 @@ export class Transport extends Emitter {
   }
 
   private async refreshToken() {
-    if (!this.opts.auth.canRefresh) return;
+    // Tokens that live 5 minutes or less make the server warn again right after each refresh: do not go round in circles.
+    // If the token does run out, the server closes with 4001 and the reconnect gets a new one.
+    if (!this.opts.auth.canRefresh || Date.now() - this.warnedAt < 30_000) return;
+    this.warnedAt = Date.now();
     try {
       const token = await this.opts.auth.refresh();
+      const ws = this.ws;
       await this.request("token.refresh", { token });
+      if (ws && this.ws === ws) this.token = token; // this socket lives on the new token now
     } catch (err) {
       this.emit("error", err);
     }
@@ -257,11 +283,23 @@ export class Transport extends Emitter {
       case 4001:
         // Token problem: refresh once through the provider, else give up.
         if (this.opts.auth.canRefresh && !this.authRefreshed) {
-          this.authRefreshed = true;
-          this.opts.auth.refresh().then(
-            () => this.scheduleReconnect(0),
+          // Without this, a provider that fails now makes the next open() send the refused token again.
+          this.opts.auth.invalidate(this.token);
+          const gen = this.openGen;
+          this.opening = true; // reconnectNow() must not race the refresh with the refused token
+          this.setState("reconnecting");
+          this.opts.auth.get().then(
+            () => {
+              if (gen !== this.openGen) return;
+              this.opening = false;
+              this.authRefreshed = true;
+              this.scheduleReconnect(0);
+            },
             (e) => {
+              if (gen !== this.openGen) return;
+              this.opening = false;
               if (e instanceof ChatError && e.type === "authentication") return this.fail(e);
+              this.emit("error", e instanceof ChatError ? e : new ChatError({ code: "token_provider", type: "network", message: String(e) }));
               this.scheduleReconnect();
             },
           );
@@ -317,17 +355,19 @@ export class Transport extends Emitter {
   private startLiveness() {
     if (this.livenessTimer) clearInterval(this.livenessTimer);
     this.livenessTimer = setInterval(() => {
-      if (this.ws && Date.now() - this.lastFrameAt > LIVENESS_MS) {
-        const ws = this.ws;
-        this.dropSocket();
-        try {
-          ws.close(4000, "liveness timeout");
-        } catch {
-          /* already closed */
-        }
-        this.scheduleReconnect();
-      }
+      if (this.ws && Date.now() - this.lastFrameAt > (this.hello ? LIVENESS_MS : CONNECT_MS)) this.dropDead();
     }, 5_000);
+  }
+
+  private dropDead(delay?: number) {
+    const ws = this.ws;
+    this.dropSocket();
+    try {
+      ws?.close(4000, "liveness timeout");
+    } catch {
+      /* already closed */
+    }
+    this.scheduleReconnect(delay);
   }
 
   private clearTimers() {

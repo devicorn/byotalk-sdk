@@ -3,6 +3,17 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { ServerMessage } from "../core/conversation.js";
 import { path } from "../core/util.js";
 
+const REQUEST_MS = 30_000;
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function parseJson(text: string): any {
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return undefined; // the page of a proxy, for example
+  }
+}
+
 export interface ChatServerOptions {
   /** sk_live_… or sk_test_… — keep it on your server. */
   secretKey: string;
@@ -75,11 +86,13 @@ export class ChatServer {
 
   // Responses follow docs/07; callers may narrow T.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async request<T = any>(method: string, path: string, body?: unknown, opts: { idempotencyKey?: string; query?: Record<string, string | number | undefined> } = {}): Promise<T> {
+  async request<T = any>(method: string, path: string, body?: unknown, opts: { idempotencyKey?: string; /** The call is safe to repeat (it carries its own id). */ retry?: boolean; query?: Record<string, string | number | undefined> } = {}): Promise<T> {
     const url = new URL(this.baseUrl + path);
     for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
+    const canRetry = method === "GET" || opts.idempotencyKey || opts.retry;
     for (let attempt = 0; ; attempt++) {
       let res: Response;
+      let text: string;
       try {
         res = await fetch(url, {
           method,
@@ -89,15 +102,18 @@ export class ChatServer {
             ...(opts.idempotencyKey ? { "idempotency-key": opts.idempotencyKey } : {}),
           },
           body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(REQUEST_MS),
         });
+        text = await res.text();
       } catch (err) {
-        if ((method === "GET" || opts.idempotencyKey) && attempt < 2) continue;
-        throw err;
+        if (!canRetry || attempt >= 2) throw err;
+        await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
+        continue;
       }
-      const text = await res.text();
-      const json = text ? JSON.parse(text) : null;
-      if (res.ok) return json as T;
-      const retry = (method === "GET" || opts.idempotencyKey) && attempt < 2 && (res.status >= 500 || res.status === 429);
+      // A proxy can answer with an HTML error page.
+      const json = parseJson(text);
+      if (res.ok && json !== undefined) return json as T;
+      const retry = canRetry && attempt < 2 && (res.status >= 500 || res.status === 429);
       if (retry) {
         await new Promise((r) => setTimeout(r, json?.error?.retryAfterMs ?? 300 * 2 ** attempt));
         continue;
@@ -141,7 +157,7 @@ export class ChatServer {
       conversationId: string,
       input: { senderId: string; text?: string; metadata?: Record<string, unknown>; replyTo?: string; clientMsgId?: `${string}-${string}-${string}-${string}-${string}` },
     ) =>
-      this.request("POST", path`/v1/conversations/${conversationId}/messages`, { clientMsgId: crypto.randomUUID(), ...input }),
+      this.request("POST", path`/v1/conversations/${conversationId}/messages`, { ...input, clientMsgId: input.clientMsgId ?? crypto.randomUUID() }, { retry: true }),
     list: (conversationId: string, opts: { before?: number; after?: number; limit?: number } = {}) =>
       this.request("GET", path`/v1/conversations/${conversationId}/messages`, undefined, { query: opts }),
     get: (id: string) => this.request("GET", path`/v1/messages/${id}`),
@@ -165,7 +181,8 @@ export class ChatServer {
       const ts = h("webhook-timestamp");
       const sigs = h("webhook-signature");
       if (!id || !ts || !sigs) throw new WebhookVerificationError("Missing webhook headers");
-      if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) throw new WebhookVerificationError("Timestamp outside the 5 minute tolerance");
+      // Written so that a timestamp that is not a number fails too.
+      if (!(Math.abs(Date.now() / 1000 - Number(ts)) <= 300)) throw new WebhookVerificationError("Timestamp outside the 5 minute tolerance");
       const body = typeof rawBody === "string" ? rawBody : rawBody.toString("utf8");
       const expected = createHmac("sha256", Buffer.from(key.replace(/^whsec_/, ""), "base64")).update(`${id}.${ts}.${body}`).digest();
       const ok = sigs.split(" ").some((s) => {

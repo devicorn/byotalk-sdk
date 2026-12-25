@@ -1,4 +1,22 @@
 // Runs code of providers, which may hang, ignore an abort signal, or fail.
+
+/** Longest wait for the next text. A caller hears silence, so calls allow less thinking than chats. */
+export const TEXT_TIMEOUT_MS = { chat: 180_000, voice: 15_000 } as const;
+/** Longest wait for any sign of life from the model: text, thinking or a tool step. */
+export const IDLE_TIMEOUT_MS = 45_000;
+export const STT_TIMEOUT_MS = 10_000;
+export const TTS_TIMEOUT_MS = 10_000;
+
+/** The HTTP status of a failure: `status` (endpoints, most SDKs) or `statusCode` (Vercel AI SDK), on the error or its cause. */
+export function statusOf(err: unknown): number | undefined {
+  for (const e of [err, (err as { cause?: unknown } | null | undefined)?.cause]) {
+    const { status, statusCode } = (e ?? {}) as { status?: unknown; statusCode?: unknown };
+    if (typeof status === "number") return status;
+    if (typeof statusCode === "number") return statusCode;
+  }
+  return undefined;
+}
+
 export class TimeoutError extends Error {
   constructor(ms: number) {
     super(`No answer within ${ms / 1000} seconds`);

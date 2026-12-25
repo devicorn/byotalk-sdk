@@ -1,7 +1,7 @@
 // The conversation of one call (docs/20-AI.md §4.4): whose turn it is, what is said, and what was heard.
 // Knows nothing about sockets or codecs: `Line` carries 20 ms frames of 48 kHz samples.
 import { CALL_RATE, dbfs, encodeWav, fade, FRAME_MS, FRAME_SAMPLES, Framer, Leveller, Resampler, rms, STT_RATE, toInt16 } from "./audio.js";
-import { guard, TimeoutError, within } from "./flow.js";
+import { guard, statusOf, STT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS, within } from "./flow.js";
 import { Speakers } from "./mind.js";
 import { isBackchannel, SentenceChunker, speakable } from "./text.js";
 import { Ear, energyDetector, type VoiceDetector } from "./turns.js";
@@ -52,8 +52,7 @@ const AHEAD_MS = 300;
 const BETWEEN_SENTENCES = 5;
 const PRIME_MS = 400;
 const IDLE_MS = 12_000;
-const STT_TIMEOUT_MS = 10_000;
-const TTS_TIMEOUT_MS = 10_000;
+const STT_LIMITED_MS = 60_000;
 const MAX_FAILURES = 3;
 const FOLLOW_UP_MS = 10_000;
 const HISTORY_LIMIT = 100;
@@ -177,6 +176,8 @@ export class VoiceSession {
   private readonly queued = new Map<string, { user: AgentUser; turns: AgentMessage[] }>();
   private readonly speakers = new Speakers();
   private failures = 0;
+  /** After a 429 from speech to text, turns are transcribed once instead of also during pauses. */
+  private sttLimitedUntil = 0;
   private checkIns = 0;
   private quietSince = 0;
   private lastReplyAt = -Infinity;
@@ -251,6 +252,7 @@ export class VoiceSession {
       detector: (this.o.detector ?? energyDetector)(),
       transcribe: (pcm, signal) => this.transcribe(pcm, signal),
       pauseMs: () => this.settings.pauseMs ?? 600,
+      early: () => performance.now() >= this.sttLimitedUntil,
       onStart: () => {
         e.during = this.reply;
         this.quietSince = performance.now();
@@ -289,7 +291,10 @@ export class VoiceSession {
         return await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, signal: either }), { signal, ms: STT_TIMEOUT_MS });
       } catch (err) {
         if (signal.aborted) throw err;
-        if (attempt < 1) continue;
+        const limited = statusOf(err) === 429;
+        if (limited) this.sttLimitedUntil = performance.now() + STT_LIMITED_MS;
+        // Asking again at once only uses up more of the limit.
+        if (attempt < 1 && !limited) continue;
         this.o.onError(err instanceof AgentError ? err : new AgentError("stt_failed", "Speech to text failed", { cause: err }));
         throw err;
       } finally {

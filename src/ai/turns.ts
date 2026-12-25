@@ -39,6 +39,8 @@ export interface EarOptions {
   transcribe: (pcm: Int16Array, signal: AbortSignal) => Promise<string>;
   /** Pause that ends a turn. Read whenever it is needed, so settings can change during a call. */
   pauseMs: () => number;
+  /** False: transcribe only when the turn is over, one request per turn. Default true. */
+  early?: () => boolean;
   onStart: () => void;
   /** Called for every frame with speech; `ms` is the amount of speech in this turn so far. */
   onVoice: (ms: number) => void;
@@ -162,7 +164,7 @@ export class Ear {
     }
     if (!this.attempt) {
       // Transcribing during the pause saves its time. Hesitant speakers would make this expensive, so it is limited.
-      if (this.silentMs >= pause || (this.silentMs >= EARLY_MS && this.early < MAX_EARLY)) this.start();
+      if (this.silentMs >= pause || (this.silentMs >= EARLY_MS && this.early < MAX_EARLY && (this.o.early?.() ?? true))) this.start();
       return;
     }
     const { text } = this.attempt;

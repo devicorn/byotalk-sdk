@@ -73,7 +73,7 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
       if (req.language) form.set("language", isoLanguage(req.language));
       for (const [k, v] of Object.entries(e.body ?? {})) form.set(k, typeof v === "string" ? v : JSON.stringify(v));
       const res = await fetch(endpointUrl(e, "/audio/transcriptions"), { method: "POST", headers: endpointHeaders(e), body: form, signal: req.signal });
-      if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey));
+      if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey), { cause: { status: res.status } });
       const r: unknown = await res.json();
       if (!isRecord(r) || typeof r.text !== "string") throw new AgentError("stt_failed", "The speech recognition endpoint returned no text");
       return r.text.trim();
@@ -167,7 +167,7 @@ function endpointTTS(e: OpenAICompatible): TextToSpeech {
         body: JSON.stringify({ response_format: "wav", ...e.body, model: e.model, input: req.text, voice, ...(req.speed && req.speed !== 1 ? { speed: req.speed } : {}) }),
         signal: req.signal,
       });
-      if (!res.ok) throw new AgentError("tts_failed", await failure("The speech endpoint", res, e.apiKey));
+      if (!res.ok) throw new AgentError("tts_failed", await failure("The speech endpoint", res, e.apiKey), { cause: { status: res.status } });
       yield* decode(res, RAW_RATE);
     },
   };
@@ -177,7 +177,7 @@ async function* bytesOf(source: AudioSource): AsyncGenerator<Uint8Array> {
   if (source instanceof Uint8Array) yield source;
   else if (source instanceof ArrayBuffer) yield new Uint8Array(source);
   else if (source instanceof Response) {
-    if (!source.ok) throw new AgentError("tts_failed", await failure("The speech provider", source));
+    if (!source.ok) throw new AgentError("tts_failed", await failure("The speech provider", source), { cause: { status: source.status } });
     if (source.body) yield* source.body as unknown as AsyncIterable<Uint8Array>;
   } else if (isRecord(source) && Symbol.asyncIterator in source) yield* source as AsyncIterable<Uint8Array>;
   else throw new TypeError("The tts function must return audio bytes, a stream of bytes or a Response");

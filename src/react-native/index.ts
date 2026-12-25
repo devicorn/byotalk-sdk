@@ -35,7 +35,11 @@ export function createChat(opts: RnChatOptions): Chat {
       else chat.transport.reconnectNow();
     } else if (s === "background") {
       if (bgTimer) clearTimeout(bgTimer);
-      bgTimer = setTimeout(() => void disconnect(), opts.backgroundGraceMs ?? BACKGROUND_GRACE_MS);
+      // A call needs the socket: wait until it is over.
+      const wait = () => {
+        bgTimer = setTimeout(() => (chat.transport.busy ? wait() : void disconnect()), opts.backgroundGraceMs ?? BACKGROUND_GRACE_MS);
+      };
+      wait();
     }
   };
 

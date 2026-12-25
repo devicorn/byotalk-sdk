@@ -1,6 +1,6 @@
 # byotalk-react-native-calls
 
-Voice and video calls for React Native apps that use [ByoTalk](https://byotalk.com). It adds the native WebRTC code, the camera and microphone permissions, a video view and hooks to [`byotalk`](https://www.npmjs.com/package/byotalk).
+Voice and video calls for React Native apps that use [ByoTalk](https://byotalk.com). It adds the native WebRTC code, the camera and microphone permissions, the switch between speaker, earpiece and headset, a video view and hooks to [`byotalk`](https://www.npmjs.com/package/byotalk).
 
 ## Install
 
@@ -70,9 +70,35 @@ Start a call with `await calls.start(conversationId, { video: true })`. The app 
 | `useCurrentCall(calls)` | The call to show on screen, or `null` |
 | `useCall(call)` | `{ state, info, participants, localMedia }`; renders again on every change |
 | `<CallVideo participant source objectFit mirror zOrder />` | Shows the camera (default) or `source="screen"` of a participant |
+| `useCallAudio()` | `{ route, routes, setRoute }`: where the sound plays, and the outputs to choose from |
+| `setAudioRoute(route)` | The same choice outside React. `null` goes back to automatic |
 | Everything in `byotalk/calls` | `Call`, `CallClient`, `Participant` and the other types |
 
 The complete call API is in the [calls guide](https://byotalk.com/docs/calls).
+
+## Sound
+
+The package starts the phone's call audio with each call and gives it back at the end. You do not need `react-native-incall-manager`; remove it, or set `audio: "off"`.
+
+- A connected headset (Bluetooth, wired or USB) is used first. Without one, sound plays on the loudspeaker while somebody shows video, and in the earpiece in a voice call.
+- When a headset connects during a call, sound moves to it. When it disconnects, sound goes back to the automatic output.
+- The screen goes dark at the ear, and stays on during video.
+
+For an app whose voice calls are hands-free, such as calls with an AI agent, make the loudspeaker the default:
+
+```ts
+createCalls(chat, { audio: "speaker" }); // "auto" (default), "speaker", "earpiece" or "off"
+```
+
+A speaker button:
+
+```tsx
+const { route, routes, setRoute } = useCallAudio();
+// route: "speaker", "earpiece", "wired", "bluetooth", or null without a call
+<Button title={`Sound: ${route}`} onPress={() => setRoute(routes[(routes.indexOf(route!) + 1) % routes.length])} />
+```
+
+With `"off"`, your app controls the audio itself, for example together with CallKit.
 
 ## Options (Expo)
 
@@ -80,13 +106,29 @@ The complete call API is in the [calls guide](https://byotalk.com/docs/calls).
 ["byotalk-react-native-calls", {
   "cameraPermission": "Used for video calls with our team",
   "microphonePermission": "Used for calls with our team",
-  "backgroundAudio": true
+  "backgroundAudio": true,
+  "backgroundAudioText": "Call in progress"
 }]
 ```
 
-`backgroundAudio` lets the sound of a running call continue on iOS while the app is in the background.
+`backgroundAudio` keeps a running call alive while the app is in the background. On iOS it adds the `audio` background mode. On Android it adds a foreground service with a notification, whose text is `backgroundAudioText`. JavaScript timers keep running during the call, so the connection stays up with the screen off. Google Play then asks you to declare the microphone foreground service in the Play Console. On Android 13 and later the notification shows only if the app may send notifications; the call continues without it.
+
+React Native CLI: add `audio` to `UIBackgroundModes` in `Info.plist`, and this to `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+<application>
+  <service
+    android:name="com.byotalk.calls.CallService"
+    android:exported="false"
+    android:foregroundServiceType="microphone"
+    android:stopWithTask="true"
+    android:label="Call in progress" />
+</application>
+```
 
 ## Limits
 
 - There is no CallKit, ConnectionService or VoIP push. A closed app shows a normal notification, not the native incoming call screen.
-- There is no switch between speaker and earpiece.

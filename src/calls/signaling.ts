@@ -48,6 +48,8 @@ export class Signaling {
       };
       ws.onclose = (ev) => {
         clearTimeout(timer);
+        // Also when close() ran while the socket was still opening, or open() would never settle.
+        reject(new ChatError({ code: "network", type: "network", message: "Media connection failed" }));
         if (this.ws !== ws) return;
         this.cleanup();
         let info: { code?: string; message?: string };
@@ -57,7 +59,6 @@ export class Signaling {
           info = { message: ev.reason };
         }
         this.failPending(new ChatError({ code: info.code ?? "network", type: "network", message: info.message ?? `Media connection closed (${ev.code})` }));
-        reject(new ChatError({ code: "network", type: "network", message: "Media connection failed" }));
         this.onClose(ev.code, info);
       };
     });
@@ -75,6 +76,10 @@ export class Signaling {
       this.pending.set(id, { resolve: resolve as Pending["resolve"], reject, timer });
       ws.send(JSON.stringify({ t, id, d }));
     });
+  }
+
+  get isOpen() {
+    return this.ws?.readyState === 1;
   }
 
   notify(t: string, d: unknown) {

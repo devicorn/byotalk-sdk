@@ -17,7 +17,8 @@ const CAMERA_ENCODINGS: RTCRtpEncodingParameters[] = [
 const SCREEN_ENCODINGS: RTCRtpEncodingParameters[] = [{ maxBitrate: 2_500_000 }];
 const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 const LAYER: Record<Exclude<VideoQuality, "off">, number> = { low: 0, medium: 1, high: 2 };
-const RECONNECT_GIVE_UP_MS = 60_000;
+/** Hang up when media did not (re)connect for this long. */
+const GIVE_UP_MS = 60_000;
 const FATAL = new Set(["call_ended", "not_found", "forbidden", "plan_limit_reached", "token_invalid"]);
 
 interface RemoteTrack {
@@ -41,6 +42,8 @@ export function mediaError(err: unknown): ChatError {
   return new ChatError({ code: "media_error", message: (err as Error)?.message ?? "Could not open the microphone or camera" });
 }
 
+const callEnded = () => new ChatError({ code: "call_ended", type: "invalid_request", message: "The call has ended" });
+
 export class Call {
   /** Server view; updated by events. */
   info: CallInfo;
@@ -58,6 +61,13 @@ export class Call {
   private recvT: ms.Transport | null = null;
   private gen = 0;
   private reconnecting = false;
+  /** The media session is set up; before that, connect() itself reports a lost socket. */
+  private opened = false;
+  private leaving: Promise<void> | undefined;
+  private giveUpTimer: ReturnType<typeof setTimeout> | null = null;
+  private restarting = new Set<string>();
+  private watched = new WeakSet<MediaStreamTrack>();
+  private cameraWork: Promise<unknown> = Promise.resolve();
   private local: LocalTracks = {};
   private producers = new Map<TrackSource, ms.Producer>();
   private mutedSources = new Set<TrackSource>();
@@ -182,14 +192,20 @@ export class Call {
     if (this.state !== "incoming") throw new ChatError({ code: "invalid_request", type: "invalid_request", message: `Cannot accept a call in state ${this.state}` });
     await this.client.takeOver(this);
     this.setState("connecting");
+    let joined = false;
     try {
-      this.local = await this.client.acquire(opts.video ?? this.kind === "video", (e) => this.emitter.emit("error", e));
+      this.local = await this.client.acquire(opts.video ?? this.kind === "video", (e) => this.warn(e));
+      if (this.hasEnded()) throw callEnded(); // hung up while the permission prompt was open
       const { call, media } = await this.client.rpc<{ call: CallInfo; media: MediaGrant }>("call.join", path`/v1/calls/${this.id}/join`, { callId: this.id });
       this.update(call);
+      if (this.hasEnded()) throw callEnded();
+      joined = true;
       await this.connect(media);
     } catch (err) {
+      // The server already counts this device as in the call: free the seat. Otherwise it still rings here.
+      if (joined) await this.leave();
       this.stopLocal();
-      if ((this.state as CallState) === "connecting") this.setState("incoming");
+      if (!this.hasEnded()) this.setState("incoming");
       this.client.release(this);
       throw err;
     }
@@ -202,8 +218,12 @@ export class Call {
   }
 
   /** Hangs up. In a one-to-one call this ends the call for both. */
-  async leave(): Promise<void> {
-    if (this.state === "ended") return;
+  leave(): Promise<void> {
+    if (this.state !== "ended") this.leaving = this.hangUp();
+    return this.leaving ?? Promise.resolve();
+  }
+
+  private async hangUp(): Promise<void> {
     this.finish();
     try {
       const r = await this.client.rpc<{ call: CallInfo }>("call.leave", path`/v1/calls/${this.id}/leave`, { callId: this.id });
@@ -216,25 +236,28 @@ export class Call {
   }
 
   async setMicrophoneEnabled(on: boolean): Promise<void> {
-    if (on && !this.local.mic) {
-      this.local.mic = await this.userTrack("audio");
-      await this.produce("mic");
-    }
+    if (on && (!this.local.mic || this.local.mic.readyState === "ended")) await this.replaceInput("mic", {});
     await this.setPaused("mic", !on);
   }
 
   /** Turning the camera off releases it (the light goes off); turning it on in an audio call upgrades to video. */
-  async setCameraEnabled(on: boolean): Promise<void> {
+  setCameraEnabled(on: boolean): Promise<void> {
+    return this.cameraTurn(() => this.toggleCamera(on));
+  }
+
+  private async toggleCamera(on: boolean): Promise<void> {
     if (!on) {
       await this.setPaused("camera", true);
       this.local.camera?.stop();
       this.emitLocal();
       return;
     }
+    if (this.local.camera?.readyState === "live" && !this.mutedSources.has("camera")) return; // already on
     const track = await this.userTrack("video");
     const old = this.local.camera;
     this.local.camera = track;
     const p = this.producers.get("camera");
+    this.watchTrack("camera", track);
     if (p) await p.replaceTrack({ track });
     else await this.produce("camera");
     if (old && old !== track) old.stop();
@@ -242,7 +265,18 @@ export class Call {
   }
 
   /** Front/back camera on phones; the next camera on desktops. */
-  async switchCamera(): Promise<void> {
+  switchCamera(): Promise<void> {
+    return this.cameraTurn(() => this.nextCamera());
+  }
+
+  /** Camera changes run one after another, so quick taps cannot open (and leak) two cameras. */
+  private cameraTurn(work: () => Promise<void>): Promise<void> {
+    const turn = this.cameraWork.then(work);
+    this.cameraWork = turn.catch(() => {});
+    return turn;
+  }
+
+  private async nextCamera(): Promise<void> {
     const devices = (await this.client.devices().enumerateDevices?.())?.filter((d) => d.kind === "videoinput") ?? [];
     const current = this.local.camera?.getSettings().deviceId;
     const next = devices.length > 1 ? devices[(devices.findIndex((d) => d.deviceId === current) + 1) % devices.length] : undefined;
@@ -255,7 +289,7 @@ export class Call {
   }
 
   setVideoInput(deviceId: string): Promise<void> {
-    return this.replaceInput("camera", { deviceId: { exact: deviceId } });
+    return this.cameraTurn(() => this.replaceInput("camera", { deviceId: { exact: deviceId } }));
   }
 
   async startScreenShare(opts: { audio?: boolean } = {}): Promise<void> {
@@ -350,6 +384,7 @@ export class Call {
 
   /** Internal: a newer server snapshot of this call. */
   update(info: CallInfo) {
+    if (this.info.status === "ended" && info.status !== "ended") return; // an older snapshot that arrived late
     this.info = info;
     const mine = info.participants.find((p) => p.userId === this.client.me);
     if (info.status === "ended") {
@@ -368,7 +403,12 @@ export class Call {
   /** Internal: opens (or reopens) the media session with a fresh grant. */
   async connect(grant: MediaGrant): Promise<void> {
     const gen = ++this.gen;
+    // Hung up (or rebuilt) during one of the awaits below: stop, and leave nothing open.
+    const check = () => {
+      if (gen !== this.gen) throw callEnded();
+    };
     this.closeSession();
+    this.armGiveUp();
     const sig = new Signaling(
       this.client.WS,
       (t, d) => {
@@ -380,7 +420,9 @@ export class Call {
     );
     this.sig = sig;
     await sig.open(grant.url);
+    check();
     const j = await sig.request<{ routerRtpCapabilities: ms.RtpCapabilities; peers: string[] }>("join", { token: grant.token });
+    check();
     if (!this.device) {
       try {
         this.device = new Device(this.client.options.device);
@@ -389,11 +431,16 @@ export class Call {
       }
     }
     if (!this.device.loaded) await this.device.load({ routerRtpCapabilities: j.routerRtpCapabilities });
+    check();
     this.sendT = await this.makeTransport(sig, grant, "send", gen);
     this.recvT = await this.makeTransport(sig, grant, "recv", gen);
     for (const u of j.peers) this.remote(u).inCall = true;
     await sig.request("ready", { rtpCapabilities: this.device.rtpCapabilities });
+    check();
     for (const s of ["mic", "camera", "screen", "screen-audio"] as const) if (this.local[s]) await this.produce(s);
+    check();
+    if (!sig.isOpen) throw new ChatError({ code: "network", type: "network", message: "Media connection closed" });
+    this.opened = true;
     this.watchNetwork();
     this.startStats();
     this.emitParticipants();
@@ -401,6 +448,7 @@ export class Call {
 
   private async makeTransport(sig: Signaling, grant: MediaGrant, direction: "send" | "recv", gen: number) {
     const o = await sig.request<ms.TransportOptions>("createTransport", { direction });
+    if (gen !== this.gen) throw callEnded();
     const opts: ms.TransportOptions = { ...o, iceServers: grant.iceServers, iceTransportPolicy: this.client.options.iceTransportPolicy ?? "all" };
     const t = direction === "send" ? this.device!.createSendTransport(opts) : this.device!.createRecvTransport(opts);
     t.on("connect", ({ dtlsParameters }, cb, eb) => void sig.request("connectTransport", { transportId: t.id, dtlsParameters }).then(() => cb(), eb));
@@ -429,15 +477,24 @@ export class Call {
     if (s === "failed") void this.restartIce(t);
   }
 
-  private async restartIce(t: ms.Transport) {
-    if (t.closed || this.state === "ended") return;
-    if (this.state === "connected") this.setState("reconnecting");
+  /** Internal: this device may be on another network now; find a new path before the old one times out. */
+  networkChanged() {
+    if (this.state !== "connected" && this.state !== "reconnecting") return;
+    for (const t of [this.sendT, this.recvT]) if (t) void this.restartIce(t, true);
+  }
+
+  private async restartIce(t: ms.Transport, stillConnected = false) {
+    if (t.closed || this.state === "ended" || this.restarting.has(t.id)) return;
+    if (this.state === "connected" && !stillConnected) this.setState("reconnecting");
+    this.restarting.add(t.id);
     try {
-      const { iceParameters } = await this.sig!.request<{ iceParameters: ms.IceParameters }>("restartIce", { transportId: t.id });
+      const { iceParameters } = await this.sig!.request<{ iceParameters: ms.IceParameters }>("restartIce", { transportId: t.id }, 5_000);
       await t.restartIce({ iceParameters });
     } catch {
       // The signaling socket is gone too: rebuild the whole session.
-      void this.reconnect();
+      if (!t.closed) void this.reconnect();
+    } finally {
+      this.restarting.delete(t.id);
     }
   }
 
@@ -448,7 +505,14 @@ export class Call {
       this.endedHere = "replaced";
       return this.finish();
     }
-    void this.reconnect();
+    if (this.opened) void this.reconnect();
+  }
+
+  private armGiveUp() {
+    this.giveUpTimer ??= setTimeout(() => {
+      this.warn(new ChatError({ code: "timeout", type: "network", message: "The call could not connect" }));
+      void this.leave();
+    }, GIVE_UP_MS);
   }
 
   /** New grant (the seat is kept for a while on the server) → new signaling socket and transports. */
@@ -456,7 +520,6 @@ export class Call {
     if (this.reconnecting || this.state === "ended") return;
     this.reconnecting = true;
     this.setState("reconnecting");
-    const started = Date.now();
     try {
       for (let attempt = 0; (this.state as CallState) !== "ended"; attempt++) {
         try {
@@ -467,8 +530,9 @@ export class Call {
           return;
         } catch (err) {
           const code = err instanceof ChatError ? err.code : "";
-          if (FATAL.has(code) || Date.now() - started > RECONNECT_GIVE_UP_MS) {
-            this.emitter.emit("error", err instanceof ChatError ? err : new ChatError({ code: "failed", message: String(err) }));
+          if (this.hasEnded()) return;
+          if (FATAL.has(code)) {
+            this.emitter.emit("error", err);
             return this.finish();
           }
           await sleep(backoffDelay(attempt, 500, 5_000));
@@ -501,6 +565,7 @@ export class Call {
           rtpParameters: d.rtpParameters as ms.RtpParameters,
           appData: { userId: d.userId, source: d.source },
         });
+        if (consumer.closed) return; // the session was rebuilt meanwhile
         const rt: RemoteTrack = { consumer, source: d.source as TrackSource, paused: d.producerPaused === true };
         const r = this.remote(d.userId as string);
         r.inCall = true;
@@ -561,6 +626,7 @@ export class Call {
   private async produce(source: TrackSource) {
     const track = this.local[source];
     if (!track || !this.sendT || this.sendT.closed) return;
+    if (source === "mic" || source === "camera") this.watchTrack(source, track);
     const paused = this.mutedSources.has(source);
     const opts: ms.ProducerOptions =
       source === "camera"
@@ -603,7 +669,22 @@ export class Call {
   private releaseIfEnded(s: MediaStream) {
     if (this.state !== "ended") return;
     for (const t of s.getTracks()) t.stop();
-    throw new ChatError({ code: "call_ended", type: "invalid_request", message: "The call has ended" });
+    throw callEnded();
+  }
+
+  /** A microphone or camera can stop by itself: unplugged, taken by another app, permission removed. */
+  private watchTrack(source: "mic" | "camera", track: MediaStreamTrack) {
+    if (this.watched.has(track)) return;
+    this.watched.add(track);
+    track.addEventListener?.("ended", () => {
+      if (this.local[source] !== track || (source === "camera" && this.mutedSources.has("camera"))) return;
+      const recover = () => this.replaceInput(source, {}); // the default device
+      (source === "camera" ? this.cameraTurn(recover) : recover()).catch(async (err) => {
+        if (this.state === "ended" || this.local[source] !== track) return;
+        await this.setPaused(source, true); // show it as off instead of sending silence
+        this.warn(err as ChatError);
+      });
+    });
   }
 
   private async replaceInput(source: "mic" | "camera", constraints: MediaTrackConstraints) {
@@ -611,6 +692,7 @@ export class Call {
     track.enabled = !this.mutedSources.has(source);
     const old = this.local[source];
     this.local[source] = track;
+    this.watchTrack(source, track);
     const p = this.producers.get(source);
     if (p) await p.replaceTrack({ track });
     else await this.produce(source);
@@ -629,9 +711,7 @@ export class Call {
     const g = globalThis as { addEventListener?: (e: string, cb: () => void) => void; removeEventListener?: (e: string, cb: () => void) => void };
     if (typeof g.addEventListener !== "function") return;
     // Network switched (Wi-Fi ↔ mobile): new candidates are needed right away.
-    const online = () => {
-      for (const t of [this.sendT, this.recvT]) if (t && !t.closed) void this.restartIce(t);
-    };
+    const online = () => this.networkChanged();
     g.addEventListener("online", online);
     this.detachOnline = () => g.removeEventListener?.("online", online);
   }
@@ -649,6 +729,7 @@ export class Call {
   }
 
   private closeSession() {
+    this.opened = false;
     for (const t of this.iceTimers.values()) clearTimeout(t);
     this.iceTimers.clear();
     this.sig?.close();
@@ -683,9 +764,19 @@ export class Call {
     this.emitter.emit("ended", this.info);
   }
 
+  /** A method, because the state can change during an await and TypeScript would not expect it. */
+  private hasEnded() {
+    return this.state === "ended";
+  }
+
   private setState(s: CallState) {
     if (this.state === s) return;
     this.state = s;
+    if (s === "reconnecting") this.armGiveUp();
+    else if (s !== "connecting" && this.giveUpTimer) {
+      clearTimeout(this.giveUpTimer);
+      this.giveUpTimer = null;
+    }
     this.emitter.emit("state", s);
     this.emitParticipants();
   }

@@ -1,7 +1,7 @@
 // What the agent knows and how it answers: settings, context and the model, for chat and calls alike.
 import type { ChatServer } from "../server/index.js";
 import { alternate } from "./brain.js";
-import { guard, TimeoutError, within } from "./flow.js";
+import { guard, IDLE_TIMEOUT_MS, TEXT_TIMEOUT_MS, TimeoutError, within } from "./flow.js";
 import { buildSystem } from "./prompt.js";
 import { withoutThinking } from "./text.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentTool, type AgentUser, type Brain, type MaybePromise, type ToolContext, type TurnInfo } from "./types.js";
@@ -14,11 +14,6 @@ const CONTEXT_TTL_MS = 30_000;
 const CONTEXT_TIMEOUT_MS = 10_000;
 const USER_TTL_MS = 5 * 60_000;
 const MAX_USERS = 1_000;
-/** Longest wait for the next text. A caller hears silence, so calls allow less thinking than chats. */
-const TEXT_TIMEOUT_MS = { chat: 180_000, voice: 15_000 } as const;
-/** Longest wait for any sign of life from the model: text, thinking or a tool step. */
-const IDLE_TIMEOUT_MS = 45_000;
-
 const TOOL_TIMEOUT_MS = { chat: 120_000, voice: 30_000 } as const;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 

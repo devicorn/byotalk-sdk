@@ -9,11 +9,32 @@ import type { CallInfo, CallKind, CallOptions, MediaGrant } from "./types.js";
 
 const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 
+const cancelled = () => new ChatError({ code: "cancelled", type: "invalid_request", message: "The call was cancelled" });
+
+function stopTracks(local: LocalTracks) {
+  for (const t of Object.values(local)) t?.stop();
+}
+
+/** Rejects as soon as `signal` aborts; a result that arrives later goes to `discard`. */
+function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined, discard: (late: T) => void): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      reject(cancelled());
+      work.then(discard, () => {});
+    };
+    signal.addEventListener("abort", abort);
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 export class CallClient {
   readonly WS: WebSocketCtor;
   private calls = new Map<string, Call>();
   private emitter = new Emitter();
   private current: Call | null = null;
+  /** Settles when no start() is in progress. */
+  private starting: Promise<unknown> = Promise.resolve();
 
   constructor(
     readonly chat: Chat,
@@ -26,7 +47,11 @@ export class CallClient {
       if (f.t === "call" && f.d?.call) this.onSnapshot(f.d.call);
     });
     // After every (re)connect: pick up calls that started ringing while we were offline.
-    chat.transport.on("hello", () => void this.refresh().catch(() => {}));
+    // The chat socket also reconnects when the network changes (React Native has no "online" event).
+    chat.transport.on("hello", () => {
+      void this.refresh().catch(() => {});
+      this.current?.networkChanged();
+    });
     if (chat.transport.isOpen) void this.refresh().catch(() => {});
   }
 
@@ -55,18 +80,37 @@ export class CallClient {
   /**
    * Starts a call in a conversation and rings the other members. Asks for the microphone (and camera for
    * video) first, so nobody is rung if permission is denied. If the conversation already has a live call,
-   * you join it instead.
+   * you join it instead. Abort `signal` to cancel while the call is still starting (the screen was closed):
+   * the devices are released, nobody keeps ringing, and this rejects with code "cancelled".
    */
-  async start(conversationId: string, opts: { video?: boolean; metadata?: Record<string, unknown> } = {}): Promise<Call> {
-    const kind: CallKind = opts.video ? "video" : "audio";
+  async start(conversationId: string, opts: { video?: boolean; metadata?: Record<string, unknown>; signal?: AbortSignal } = {}): Promise<Call> {
+    if (opts.signal?.aborted) throw cancelled();
     const warnings: ChatError[] = [];
-    const local = await this.acquire(kind === "video", (e) => warnings.push(e));
+    const local = await abortable(this.acquire(!!opts.video, (e) => warnings.push(e)), opts.signal, stopTracks);
+    // One at a time: a cancelled start hangs up before the next one, which could otherwise join the same call.
+    const turn = this.starting.then(() => this.ring(conversationId, opts, local, warnings));
+    this.starting = turn.catch(() => {});
+    return turn;
+  }
+
+  private async ring(conversationId: string, opts: { video?: boolean; metadata?: Record<string, unknown>; signal?: AbortSignal }, local: LocalTracks, warnings: ChatError[]): Promise<Call> {
+    const { signal } = opts;
+    const kind: CallKind = opts.video ? "video" : "audio";
+    if (signal?.aborted) {
+      stopTracks(local);
+      throw cancelled();
+    }
     let out: { call: CallInfo; created: boolean; media: MediaGrant | null };
     try {
       out = await this.rpc("call.start", "/v1/calls", { cid: conversationId, kind, metadata: opts.metadata }, { conversationId, kind, metadata: opts.metadata });
     } catch (err) {
-      for (const t of Object.values(local)) t?.stop();
+      stopTracks(local);
       throw err;
+    }
+    const live = this.calls.get(out.call.id);
+    if (live && live === this.current && live.state !== "ended") {
+      stopTracks(local); // a second tap on the call button: this device is already in that call
+      return live;
     }
     const call = new Call(this, out.call, "connecting", local);
     this.track(call);
@@ -75,12 +119,17 @@ export class CallClient {
       call.finish(); // e.g. ended at once because the other person is busy
       return call;
     }
-    await this.takeOver(call);
+    const abort = () => void call.leave();
+    signal?.addEventListener("abort", abort);
     try {
-      await call.connect(out.media);
+      await this.takeOver(call);
+      if (!signal?.aborted) await call.connect(out.media);
+      if (signal?.aborted) throw cancelled();
     } catch (err) {
-      await call.leave().catch(() => {});
-      throw err;
+      await call.leave();
+      throw signal?.aborted ? cancelled() : err;
+    } finally {
+      signal?.removeEventListener("abort", abort);
     }
     return call;
   }
@@ -143,11 +192,14 @@ export class CallClient {
   async takeOver(call: Call) {
     const cur = this.current;
     this.current = call;
+    this.chat.transport.busy = true;
     if (cur && cur !== call && cur.state !== "ended") await cur.leave().catch(() => {});
   }
 
   release(call: Call) {
-    if (this.current === call) this.current = null;
+    if (this.current !== call) return;
+    this.current = null;
+    this.chat.transport.busy = false;
   }
 
   devices(): NonNullable<CallOptions["mediaDevices"]> {

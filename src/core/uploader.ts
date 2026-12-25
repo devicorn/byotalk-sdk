@@ -2,7 +2,7 @@
 import { ChatError } from "./errors.js";
 import type { RestClient } from "./rest.js";
 import type { Attachment, UploadInput } from "./types.js";
-import { path } from "./util.js";
+import { abortError, path } from "./util.js";
 
 interface UploadTicket {
   attachmentId: string;
@@ -18,15 +18,16 @@ export class Uploader {
   async upload(conversationId: string, file: UploadInput, opts: { onProgress?: (p: number) => void; signal?: AbortSignal }): Promise<Attachment> {
     const name = isBlob(file) ? ((file as File).name ?? "file") : file.name;
     const type = isBlob(file) ? file.type || "application/octet-stream" : file.type;
-    const size = isBlob(file) ? file.size : await sizeOfUri(file.uri);
+    // React Native: read the file:// or content:// URI once, for the size and for a PUT body.
+    const blob = isBlob(file) ? file : await readUri(file.uri);
+    const size = blob?.size ?? 1;
     const ticket = await this.rest.request<UploadTicket>("POST", "/v1/uploads", {
       body: { conversationId, filename: name, size, contentType: type },
       signal: opts.signal,
     });
     if (ticket.upload.method === "PUT") {
-      // React Native: read the file:// or content:// URI into a Blob first.
-      const body = isBlob(file) ? file : await (await fetch(file.uri)).blob();
-      await send("PUT", ticket.upload.url, body, ticket.upload.headers ?? {}, opts);
+      if (!blob) throw new ChatError({ code: "invalid_file", type: "invalid_request", message: `Could not read ${name}` });
+      await send("PUT", ticket.upload.url, blob, ticket.upload.headers ?? {}, opts);
     } else {
       const form = new FormData();
       for (const [k, v] of Object.entries(ticket.upload.fields ?? {})) form.append(k, v);
@@ -39,12 +40,11 @@ export class Uploader {
   }
 }
 
-async function sizeOfUri(uri: string): Promise<number> {
+async function readUri(uri: string): Promise<Blob | null> {
   try {
-    const res = await fetch(uri);
-    return (await res.blob()).size;
+    return await (await fetch(uri)).blob();
   } catch {
-    return 1;
+    return null;
   }
 }
 
@@ -58,23 +58,32 @@ function send(
 ): Promise<void> {
   const XHR = (globalThis as { XMLHttpRequest?: typeof XMLHttpRequest }).XMLHttpRequest;
   if (XHR && opts.onProgress) {
-    return new Promise((resolve, reject) => {
+    return new Promise<void>((resolve, reject) => {
+      if (opts.signal?.aborted) return reject(abortError());
       const xhr = new XHR();
+      const abort = () => xhr.abort();
       xhr.open(method, url);
       for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
       xhr.upload.onprogress = (e) => e.lengthComputable && opts.onProgress!(e.loaded / e.total);
       xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(uploadError(xhr.status)));
-      xhr.onerror = () => reject(new ChatError({ code: "storage_unavailable", type: "unavailable", message: "Upload failed" }));
-      opts.signal?.addEventListener("abort", () => xhr.abort());
+      xhr.onerror = () => reject(uploadError());
+      xhr.onabort = () => reject(abortError());
+      xhr.onloadend = () => opts.signal?.removeEventListener("abort", abort);
+      opts.signal?.addEventListener("abort", abort);
       xhr.send(body);
     });
   }
-  return fetch(url, { method, body, headers, signal: opts.signal }).then((res) => {
-    if (!res.ok) throw uploadError(res.status);
-  });
+  return fetch(url, { method, body, headers, signal: opts.signal }).then(
+    (res) => {
+      if (!res.ok) throw uploadError(res.status);
+    },
+    (err) => {
+      throw opts.signal?.aborted ? err : uploadError();
+    },
+  );
 }
 
-const uploadError = (status: number) =>
+const uploadError = (status?: number) =>
   status === 413 || status === 400
     ? new ChatError({ code: "file_too_large", type: "payload_too_large", message: `Upload rejected (${status})`, status })
-    : new ChatError({ code: "storage_unavailable", type: "unavailable", message: `Upload failed (${status})`, status });
+    : new ChatError({ code: "storage_unavailable", type: "unavailable", message: status ? `Upload failed (${status})` : "Upload failed", status });
