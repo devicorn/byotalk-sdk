@@ -82,7 +82,7 @@ describe("a model of its own for calls", () => {
   });
 });
 
-describe("what tools returned during a call", () => {
+describe("what tools returned earlier", () => {
   const setup = (execute: (a: unknown, signal: AbortSignal) => unknown) => {
     const systems: string[] = [];
     const brain: Brain = {
@@ -98,10 +98,10 @@ describe("what tools returned during a call", () => {
     const server = { request: async () => ({ settings: { rules: "Be kind." } }) } as unknown as ChatServer;
     const tool: AgentTool = { name: "check_domain", description: "", parameters: {}, execute: async (a, ctx) => execute(a, ctx.signal) };
     const mind = new Mind({ server, agentId: "ai", name: () => "Mia", brain, tools: [tool], instructions: "", context: undefined, settings: {}, voices: new Set(), onError: () => {} });
-    const ask = async (content: string, o: { callId?: string; user?: string; signal?: AbortSignal } = {}) => {
+    const ask = async (content: string, o: { callId?: string; conversationId?: string; user?: string; before?: string; signal?: AbortSignal } = {}) => {
       const callId = "callId" in o ? o.callId : "call1";
-      const info = { channel: callId ? "voice" : "chat", agentId: "ai", conversationId: "c1", ...(callId ? { callId } : {}), user: { id: o.user ?? "u1", name: "Asha", metadata: {} } } as const;
-      for await (const _ of mind.reply({ info, group: false, messages: [{ id: "m1", role: "user", content }], signal: o.signal ?? new AbortController().signal, pause: async () => {} }));
+      const info = { channel: callId ? "voice" : "chat", agentId: "ai", conversationId: o.conversationId ?? "c1", ...(callId ? { callId } : {}), user: { id: o.user ?? "u1", name: "Asha", metadata: {} } } as const;
+      for await (const _ of mind.reply({ info, group: false, messages: [...(o.before ? [{ id: "m-1", role: "user" as const, content: "hello" }, { id: "m0", role: "assistant" as const, content: o.before }] : []), { id: "m1", role: "user", content }], signal: o.signal ?? new AbortController().signal, pause: async () => {} }));
       return systems.at(-1)!;
     };
     return { mind, ask };
@@ -118,10 +118,33 @@ describe("what tools returned during a call", () => {
     mind.forget("call1");
     expect(await ask("and?")).not.toContain("zappo");
   });
-  it("is not kept in chat", async () => {
+  it("is kept in chat for the same conversation and person, with its age", async () => {
+    const { ask } = setup(() => ({ booked: true }));
+    const chat = { callId: undefined };
+    expect(await ask("check", chat)).not.toContain("Earlier in this chat");
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    const system = await ask("did you book it?", chat);
+    expect(system).toContain('Earlier in this chat');
+    expect(system).toContain('5 min ago: check_domain({"name":"zappo"}): {"booked":true}');
+    expect(system).not.toContain("Earlier in this call");
+    expect(await ask("and?", { ...chat, user: "u2" })).not.toContain("zappo");
+    expect(await ask("and?", { ...chat, conversationId: "c2" })).not.toContain("zappo");
+    expect(await ask("and?")).not.toContain("zappo");
+  });
+  it("is dropped in chat after a day", async () => {
     const { ask } = setup(() => "free");
     await ask("check", { callId: undefined });
+    await vi.advanceTimersByTimeAsync(23 * 3_600_000);
+    expect(await ask("and?", { callId: undefined })).toContain("23 h ago: check_domain");
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000);
     expect(await ask("and?", { callId: undefined })).not.toContain("zappo");
+  });
+  it("tells a chat model that its own earlier messages count, also when the results are gone", async () => {
+    const { ask } = setup(() => "free");
+    const note = "What you said in this chat that you did, you did";
+    expect(await ask("hi", { callId: undefined })).not.toContain(note);
+    expect(await ask("and?", { callId: undefined, before: "Your table is booked." })).toContain(note);
+    expect(await ask("and?", { before: "Your table is booked." })).not.toContain(note);
   });
   it("stays on one line, short, and limited to the last ones", async () => {
     let n = 0;

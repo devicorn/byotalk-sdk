@@ -189,6 +189,11 @@ export class Ear {
     return this.audio !== null && this.words;
   }
 
+  /** Speech to text is working on the turn that is going on. */
+  get transcribing(): boolean {
+    return this.audio !== null && (this.probing || (this.attempt !== null && this.attempt.text === undefined));
+  }
+
   /** One decoded frame. `timestamp` is the RTP timestamp in 48 kHz samples. */
   push(frame: Int16Array, timestamp: number, now: number): void {
     if (this.closed) return;

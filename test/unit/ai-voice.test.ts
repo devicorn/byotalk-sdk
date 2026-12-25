@@ -23,6 +23,8 @@ class Call {
   heardNow: string | Error = "";
   /** Requests to speech to text. */
   asked = 0;
+  /** How long speech to text takes. */
+  sttMs = 0;
   answer: (r: ThinkRequest) => AsyncIterable<string> = async function* () { yield "Sure, I can do that."; };
   ttsFails = false;
   /** How many times the voice returns silence before it speaks, and how long it is silent before each first word. */
@@ -46,7 +48,7 @@ class Call {
         clear: async () => this.queue.splice(0).length,
         hangUp: () => { this.hungUp = true; this.session.stop(); },
       },
-      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { this.asked++; if (this.heardNow instanceof Error) throw this.heardNow; return this.heardNow; } } as never,
+      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { this.asked++; const heard = this.heardNow; if (this.sttMs) await new Promise((r) => setTimeout(r, this.sttMs)); if (heard instanceof Error) throw heard; return heard; } } as never,
       tts: {
         kind: "byotalk-tts", name: "fake",
         speak: (r: { text: string }) => sing(this, r.text),
@@ -197,6 +199,58 @@ describe("voice session", () => {
     c.session.stop();
   });
 
+  it.each([2200, 3500, 5000])("is interrupted when speech to text takes %i ms", async (sttMs) => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    const long = "This is a very long answer that goes on and on. ".repeat(6).trim();
+    c.answer = async function* () { yield long; };
+    await c.say("Tell me everything.");
+    await c.run(2500);
+    c.sttMs = sttMs;
+    c.answer = async function* () { yield "Yes, on Sunday."; };
+    await c.say("Stop, are you open on Sunday?", 2000);
+    const before = c.playedFrames;
+    await c.run(sttMs);
+    expect(c.playedFrames - before).toBeLessThan(5);
+    await c.run(2500);
+    expect(c.lines.slice(-3)).toEqual([expect.stringMatching(/^assistant: This is .* --$/), "user: Stop, are you open on Sunday?", "assistant: Yes, on Sunday."]);
+  });
+  it("is interrupted by a caller who pauses while speech to text is slow", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    const long = "This is a very long answer that goes on and on. ".repeat(6).trim();
+    c.answer = async function* () { yield long; };
+    await c.say("Tell me everything.");
+    await c.run(2500);
+    c.sttMs = 4800;
+    c.answer = async function* () { yield "It is forty nine euros."; };
+    await c.say("Wait, stop please.", 1300);
+    const before = c.playedFrames;
+    await c.run(500);
+    await c.say("Wait, stop please. What is the price?", 2000);
+    await c.run(4800);
+    expect(c.playedFrames - before).toBeLessThan(5);
+    await c.run(2500);
+    expect(c.lines.slice(-3)).toEqual([expect.stringMatching(/^assistant: This is .* --$/), "user: Wait, stop please. What is the price?", "assistant: It is forty nine euros."]);
+  });
+  it("does not wait forever for speech to text while there is a sound", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    c.answer = async function* () { yield "This is a very long answer that goes on and on. ".repeat(6).trim(); };
+    await c.say("Tell me everything.");
+    await c.run(2500);
+    c.sttMs = 9_900;
+    c.heardNow = "";
+    await c.run(3_000, true);
+    const before = c.playedFrames;
+    await c.run(4_500, true);
+    expect(c.playedFrames).toBe(before);
+    await c.run(2_000, true);
+    expect(c.playedFrames).toBeGreaterThan(before + 40);
+  });
   it("does not stop when interruptions are off, and answers afterwards", async () => {
     const c = new Call({ settings: { interruptions: "off" } });
     const text = "This is a rather long sentence that takes some seconds to say.";

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- AI agents: in chat, the model again sees what its tools returned earlier in the same conversation. Before, it could deny a booking it had made and book again. The last 8 results per person and conversation are kept for 24 hours in the memory of the agent process. Tools that must not run twice still need their own check.
+- AI agents: a caller can interrupt the agent also when speech to text takes longer than about 1.8 s. Since 0.9.0 the agent took such words for noise and went on talking. It now waits up to 8 s while speech to text is still working, and 2.5 s as before otherwise.
+
 ## 0.9.0
 
 ### Changed
