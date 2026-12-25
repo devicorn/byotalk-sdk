@@ -2,8 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Calls: `calls.start(conversationId, { signal })`. Aborting the signal cancels a call that is still starting: the camera and microphone are released, the other side stops ringing, and `start()` rejects with the code `cancelled`.
+
 ### Fixed
 
+- Calls: two quick taps on a call button give one call, not a second one that is left open.
+- Calls: hanging up while the microphone prompt is open, or while the media server connects, ends the call at once. A denied microphone leaves an incoming call ringing, so it can be answered again.
+- Calls: a call that does not connect within a minute ends with the error `timeout`, instead of trying for ever.
+- Calls: after a network change (Wi-Fi to mobile data) the media connection is renewed as soon as the chat socket is back.
+- Calls: a microphone or camera that stops by itself, such as an unplugged headset, is replaced by the default one. If there is none, it shows as off, and turning it on tries again.
+- Calls: an old status that arrives late does not bring an ended call back.
 - AI agents: a group whose only members are the agent and one person now works like a direct conversation. The agent answers every message, greets on calls and answers its calls without `calls.groups`. Before, it stayed silent on such calls until somebody said its name, which apps that make one group per topic hit on every call.
 - AI agents: when speech to text answers 429, the agent no longer asks again at once. For the next minute it sends one request per turn instead of also transcribing during pauses, so calls recover sooner on providers with low limits.
 
