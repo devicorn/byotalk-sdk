@@ -476,8 +476,9 @@ export class ByotalkAgent {
     const { stt, tts, mind } = this;
     const rest = this.rest!;
     const callPath = (action: string) => path`/v1/calls/${call.id}/` + action;
+    // Fresh, because some settings count for the whole call: the earlier messages and its longest time.
     const [settings, conversation, fromAgent] = await retry(
-      () => Promise.all([mind.settings(), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]),
+      () => Promise.all([mind.settings(true), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]),
       RETRY_MS,
       signal,
     );
@@ -557,7 +558,7 @@ export class ByotalkAgent {
     const { id: callId, conversationId } = call;
     const failed = (message: string) => (cause: unknown) => this.report(new AgentError("call_failed", message, { cause }));
     const save = async () => {
-      if (!(await this.mind.settings()).callTranscript) return;
+      if (!(await this.mind.settings(true)).callTranscript) return;
       const edit = typeof calls.transcript === "function" ? { edit: calls.transcript } : {};
       await saveCall({ server, agentId, callId, conversationId, transcript, ...edit });
     };

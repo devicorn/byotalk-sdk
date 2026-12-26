@@ -2,7 +2,7 @@
 
 ## 0.13.0
 
-Everything here is new and optional. Without the new options and imports nothing changes.
+The additions are optional. Without the new options and imports your app behaves as before.
 
 ### Added
 
@@ -15,6 +15,10 @@ Everything here is new and optional. Without the new options and imports nothing
 - AI agents: `calls.noise: "strict"` for callers in loud places. The agent takes only clear voices for speech and drops text that the speech recognition made up from noise.
 - AI agents: `calls.sttBackup` sets when the next speech to text provider of a list is asked, and whether the first one keeps its place after it was slow.
 - Server: `server.calls.list()`, `get()` and `end()`.
+
+### Changed
+
+- AI agents: settings from the portal are loaded again at the start of each call, so a saved change counts for the next call. Before, a call could start with settings that were up to a minute old.
 
 ## 0.12.0
 
