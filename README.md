@@ -212,6 +212,17 @@ await agent.start();
     },
   }
   ```
+- When the caller says nothing, the agent asks twice whether they are still there and then hangs up, after 12 seconds each. Change it when people look at something during the call:
+
+  ```ts
+  calls: {
+    silence: {
+      checkInAfterMs: [15_000, 45_000],   // speaks up twice; [] never does
+      hangUpAfterMs: 5 * 60_000,          // after the last check-in; false: never
+      instructions: "Carry on with the next idea.",
+    },
+  }
+  ```
 
   Run the agent on a server with a fast connection to your providers. `agent.on("call_turn", (t) => console.log(t.totalMs, t.answerMs, t.sttMs, t.thinkMs, t.speakMs))` shows which step makes callers wait. `totalMs` ends at the first sound, `answerMs` at the first sound of the answer itself: a filler hides a slow model from the first, not from the second. With a filler for tools, the model is told not to announce a tool itself.
 - Speech recognition gets names and mixed languages right more often when it knows them. Fields for the provider go into `body`, and a list becomes repeated form fields: `stt: { baseUrl, model, apiKey, body: { keywords: ["ByoTalk"], languages: ["hi", "en"] } }`.
