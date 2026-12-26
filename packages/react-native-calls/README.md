@@ -68,7 +68,7 @@ Start a call with `await calls.start(conversationId, { video: true })`. The app 
 |---|---|
 | `createCalls(chat, options?)` | Makes the call client. Create one per signed-in chat, right after `createChat()` |
 | `useCurrentCall(calls)` | The call to show on screen, or `null` |
-| `useCall(call)` | `{ state, info, participants, localMedia }`; renders again on every change |
+| `useCall(call)` | `{ state, presence, info, participants, localMedia }`; renders again on every change. `presence` is `"waiting"` (nobody else yet), `"together"` or `"alone"` (the others left) |
 | `<CallVideo participant source objectFit mirror zOrder />` | Shows the camera (default) or `source="screen"` of a participant |
 | `useCallAudio()` | `{ route, routes, setRoute }`: where the sound plays, and the outputs to choose from |
 | `setAudioRoute(route)` | The same choice outside React. `null` goes back to automatic |
@@ -100,6 +100,14 @@ const { route, routes, setRoute } = useCallAudio();
 
 With `"off"`, your app controls the audio itself, for example together with CallKit.
 
+## When the others are gone
+
+A group call goes on for a person who is alone in it. Set a time in milliseconds after which this device leaves by itself. It counts only after somebody else was in the call, stops when they come back, and does not count while this device reconnects:
+
+```ts
+createCalls(chat, { leaveWhenAlone: 40_000 }); // off by default
+```
+
 ## Options (Expo)
 
 ```json
@@ -111,13 +119,18 @@ With `"off"`, your app controls the audio itself, for example together with Call
 }]
 ```
 
-`backgroundAudio` keeps a running call alive while the app is in the background. On iOS it adds the `audio` background mode. On Android it adds a foreground service with a notification, whose text is `backgroundAudioText`. JavaScript timers keep running during the call, so the connection stays up with the screen off. Google Play then asks you to declare the microphone foreground service in the Play Console. On Android 13 and later the notification shows only if the app may send notifications; the call continues without it.
+`backgroundAudio` keeps a running call alive while the app is in the background. On iOS it adds the `audio` background mode. On Android it adds a foreground service with a notification, whose text is `backgroundAudioText`. JavaScript timers keep running during the call, so the connection stays up with the screen off. Google Play then asks you to declare the microphone foreground service in the Play Console. On Android 13 and later the notification shows only if the app may send notifications; the call continues without it. If your app does not ask for that permission itself, let the package ask once per app start, when a call connects:
+
+```ts
+createCalls(chat, { askForNotifications: true }); // off by default
+```
 
 React Native CLI: add `audio` to `UIBackgroundModes` in `Info.plist`, and this to `AndroidManifest.xml`:
 
 ```xml
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
 <application>
   <service

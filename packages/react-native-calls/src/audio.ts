@@ -51,6 +51,12 @@ function sync() {
   native()?.update(...args);
 }
 
+/** Internal: starts the call's notification again, which Android dropped while it was not allowed. */
+export function refreshCall() {
+  running = "";
+  sync();
+}
+
 /** Internal: the calls of this client control the audio session. */
 export function manageAudio(calls: CallClient, audio: CallAudio) {
   if (audio === "off" || !native()) return;

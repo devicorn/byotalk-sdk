@@ -37,6 +37,14 @@ export interface MediaGrant {
  */
 export type CallState = "incoming" | "connecting" | "connected" | "reconnecting" | "ended";
 
+/**
+ * The other people in the call:
+ * - `waiting`: nobody else has joined yet ("Calling...")
+ * - `together`: somebody else is in the call now
+ * - `alone`: the others were here, and all of them have left or lost their connection
+ */
+export type CallPresence = "waiting" | "together" | "alone";
+
 export type TrackSource = "mic" | "camera" | "screen" | "screen-audio";
 
 export interface Participant {
@@ -88,4 +96,9 @@ export interface CallOptions {
   WebSocket?: WebSocketCtor;
   /** Camera capture settings (default 1280×720 at 30 fps). */
   video?: { width?: number; height?: number; frameRate?: number };
+  /**
+   * Hang up when everybody else has been gone for this many milliseconds, for example 40000. It starts when the last of
+   * them leaves or loses the connection, and stops when one comes back. Off by default: the call stays open.
+   */
+  leaveWhenAlone?: number;
 }

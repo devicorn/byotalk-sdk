@@ -21,6 +21,8 @@ class MediaSocket {
   /** Never opens (a network that drops packets). */
   static stuck = false;
   static refuse = new Set<string>();
+  /** Who is already in the call when this device joins. */
+  static peers: string[] = [];
   readyState = 0;
   sent: string[] = [];
   onopen: Handler | null = null;
@@ -37,7 +39,7 @@ class MediaSocket {
     if (!id || MediaSocket.refuse.has(t)) return;
     const d =
       t === "join"
-        ? { routerRtpCapabilities: fakeParameters.generateRouterRtpCapabilities(), peers: [] }
+        ? { routerRtpCapabilities: fakeParameters.generateRouterRtpCapabilities(), peers: MediaSocket.peers }
         : t === "createTransport"
           ? fakeParameters.generateTransportRemoteParameters()
           : t === "produce"
@@ -161,6 +163,7 @@ afterEach(async () => {
   vi.useRealTimers();
   MediaSocket.stuck = false;
   MediaSocket.refuse.clear();
+  MediaSocket.peers = [];
   for (const c of clients.splice(0)) c.active?.finish();
   MediaSocket.all = [];
 });
@@ -369,6 +372,66 @@ describe("lost network", () => {
     expect(call.state).toBe("connected");
     expect(s.tracks).toHaveLength(1);
     expect(s.live()).toHaveLength(1);
+  });
+});
+
+describe("the others in the call", () => {
+  const notify = (t: string, i = 0) => MediaSocket.all[i]!.onmessage?.({ data: JSON.stringify({ t, d: { userId: "you" } }) });
+  const connected = async (leaveWhenAlone?: number) => {
+    vi.useFakeTimers();
+    const s = setup();
+    (s.client.options as { leaveWhenAlone?: number }).leaveWhenAlone = leaveWhenAlone;
+    const p = s.client.start("c1");
+    await vi.advanceTimersByTimeAsync(10);
+    const call = await p;
+    report(call, "connected");
+    return call;
+  };
+
+  it("presence: nobody yet, together, then alone", async () => {
+    const call = await connected();
+    const seen: string[] = [];
+    call.on("participants", () => seen.push(call.presence));
+    expect(call.presence).toBe("waiting");
+    notify("peerJoined");
+    notify("peerLeft");
+    await flush();
+    expect(seen).toEqual(["together", "alone"]);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(call.state).toBe("connected"); // without the option it stays
+  });
+
+  it("leaveWhenAlone hangs up only after the others were there and stayed away", async () => {
+    const call = await connected(40_000);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(call.state).toBe("connected"); // still waiting for the first one
+    notify("peerJoined");
+    notify("peerLeft");
+    await vi.advanceTimersByTimeAsync(39_000);
+    notify("peerJoined");
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(call.state).toBe("connected");
+    notify("peerLeft");
+    await vi.advanceTimersByTimeAsync(39_000);
+    expect(call.state).toBe("connected");
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(call.state).toBe("ended");
+  });
+
+  it("does not count while this device reconnects, and sees who left meanwhile", async () => {
+    MediaSocket.peers = ["you"];
+    const call = await connected(40_000);
+    expect(call.presence).toBe("together");
+    MediaSocket.peers = [];
+    MediaSocket.all[0]!.close(1006);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(MediaSocket.all.length).toBeGreaterThan(1);
+    expect([call.state, call.presence]).toEqual(["reconnecting", "alone"]);
+    report(call, "connected");
+    await vi.advanceTimersByTimeAsync(39_000);
+    expect(call.state).toBe("connected");
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(call.state).toBe("ended");
   });
 });
 

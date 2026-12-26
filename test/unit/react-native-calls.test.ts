@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { NativeModules, device, render, registerHeadlessTask } = vi.hoisted(() => ({
+const { NativeModules, device, render, registerHeadlessTask, PermissionsAndroid, Platform } = vi.hoisted(() => ({
+  PermissionsAndroid: { PERMISSIONS: { POST_NOTIFICATIONS: "notify" }, check: vi.fn(), request: vi.fn() },
+  Platform: { OS: "android", Version: 34 },
   registerHeadlessTask: vi.fn(),
   render: vi.fn(),
   NativeModules: {} as Record<string, unknown>,
@@ -14,7 +16,8 @@ const { NativeModules, device, render, registerHeadlessTask } = vi.hoisted(() =>
 }));
 vi.mock("react-native", () => ({
   NativeModules,
-  Platform: { OS: "android" },
+  PermissionsAndroid,
+  Platform,
   AppRegistry: { registerHeadlessTask },
   DeviceEventEmitter: { addListener: (_name: string, f: (state: unknown) => void) => void (device.emit = f) },
 }));
@@ -159,6 +162,33 @@ describe("sound output", () => {
     change({ state: "ended" });
     device.emit({ route: "earpiece", routes: ["earpiece"] }); // late
     expect(shown()).toEqual({ route: null, routes: [] });
+  });
+
+  it("asks for notifications once, when a call is connected, and shows the notification after a yes", async () => {
+    const { add } = await setup();
+    const { manageNotifications } = await import("../../packages/react-native-calls/src/notifications.js");
+    const calls = emitter();
+    manageNotifications(calls as never);
+    PermissionsAndroid.check.mockResolvedValue(false);
+    PermissionsAndroid.request.mockResolvedValue("granted");
+    const c = add(fakeCall());
+    calls.emit("call", c.call);
+    c.call.emit("state", "connecting");
+    expect(PermissionsAndroid.check).not.toHaveBeenCalled();
+    c.call.emit("state", "connected");
+    await vi.waitFor(() => expect(native.update).toHaveBeenCalledTimes(2));
+    c.call.emit("state", "connected");
+    expect(PermissionsAndroid.request).toHaveBeenCalledTimes(1);
+    expect(PermissionsAndroid.request).toHaveBeenCalledWith("notify");
+  });
+
+  it("does not ask before Android 13", async () => {
+    const { manageNotifications } = await import("../../packages/react-native-calls/src/notifications.js");
+    const calls = { on: vi.fn() };
+    Platform.Version = 32;
+    manageNotifications(calls as never);
+    Platform.Version = 34;
+    expect(calls.on).not.toHaveBeenCalled();
   });
 
   it('does nothing with "off", or in an app build without the native module', async () => {
