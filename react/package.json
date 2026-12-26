@@ -1,0 +1,4 @@
+{
+  "main": "../dist/react.cjs",
+  "types": "../dist/react.d.ts"
+}

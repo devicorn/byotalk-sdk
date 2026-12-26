@@ -1,6 +1,6 @@
 {
   "name": "byotalk",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "ByoTalk chat SDK: realtime client for web, React Native and Node, voice/video calls, server helpers and the db migrate CLI.",
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,7 @@
     "dist",
     "ai",
     "calls",
+    "react",
     "react-native",
     "server",
     "README.md",
@@ -108,9 +109,9 @@
     "mongodb": "^7.7.0",
     "mysql2": "^3.24.5",
     "pg": "^8.23.1",
+    "react": ">=18",
     "react-native": ">=0.72",
-    "react-native-mmkv": ">=2.10",
-    "react": ">=18"
+    "react-native-mmkv": ">=2.10"
   },
   "peerDependenciesMeta": {
     "@react-native-async-storage/async-storage": {
