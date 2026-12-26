@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ChatServer, WebhookVerificationError } from "../../src/server/index.js";
 import { detectEngine, migrationSql, mysqlStatements } from "../../src/cli/index.js";
 
@@ -74,5 +74,30 @@ describe("CLI engines", () => {
     expect(stmts).toHaveLength(6);
     expect(stmts.join("\n")).toContain("CREATE TABLE IF NOT EXISTS chat_messages");
     expect(stmts.join("\n")).not.toMatch(/__P__|DELETE/);
+  });
+});
+
+describe("calls", () => {
+  it("lists, reads and ends calls", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL, o: RequestInit) => {
+      asked.push(`${o.method} ${String(url)}`);
+      return new Response("{}", { status: 200 });
+    });
+    try {
+      const s = new ChatServer({ secretKey: secret, baseUrl: "http://localhost:1" });
+      await s.calls.list({ conversationId: "c 1", live: false, limit: 5 });
+      await s.calls.list();
+      await s.calls.get("call_1");
+      await s.calls.end("call/1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(asked).toEqual([
+      "GET http://localhost:1/v1/calls?conversationId=c+1&live=false&limit=5",
+      "GET http://localhost:1/v1/calls",
+      "GET http://localhost:1/v1/calls/call_1",
+      "POST http://localhost:1/v1/calls/call%2F1/end",
+    ]);
   });
 });

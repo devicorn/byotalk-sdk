@@ -1,6 +1,7 @@
 // byotalk/ai — an AI user that answers chat and calls. Runs in your backend (docs/20-AI.md).
 export { ByotalkAgent, createByotalkAgent } from "./agent.js";
 export type { AgentEvents, AgentOptions, CallOptions as AgentCallOptions, EndedCall } from "./agent.js";
+export type { CallLine, EditTranscript } from "./call-log.js";
 export { langgraph, type LangGraphOptions } from "./brain.js";
 export type { ChatAnswer, ChatOptions as AgentChatOptions } from "./chat.js";
 export type { ContextSource } from "./mind.js";

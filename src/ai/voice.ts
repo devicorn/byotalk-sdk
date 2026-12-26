@@ -21,6 +21,8 @@ export interface TranscriptEntry {
   text: string;
   at: Date;
   interrupted?: boolean;
+  /** What the agent said without its fillers ("One moment, please."), when there was one. Empty if there was nothing else. */
+  answer?: string;
 }
 
 export interface ThinkRequest {
@@ -348,6 +350,8 @@ export class VoiceSession {
   private sttLimitedUntil = 0;
   private sttMs = 0;
   private checkIns = 0;
+  /** The time for this call is over. */
+  private leaving = false;
   private readonly checkInAfter: number[];
   private quietSince = 0;
   private lastReplyAt = -Infinity;
@@ -636,6 +640,8 @@ export class VoiceSession {
       this.quietSince = now;
     } else if (this.busy || [...this.ears.values()].some((e) => e.ear.talking && !e.ignored)) {
       this.quietSince = now;
+    } else if (this.leaving) {
+      this.goodbye();
     } else if (this.started && !this.o.group && now - this.quietSince > this.patience()) {
       this.checkIn();
     }
@@ -697,6 +703,17 @@ export class VoiceSession {
   private patience(): number {
     const hangUp = this.o.silence?.hangUpAfterMs ?? HANG_UP_MS;
     return this.checkInAfter[this.checkIns] ?? (hangUp === false ? Infinity : hangUp);
+  }
+
+  /** Ends the call politely: with a goodbye as soon as nobody is speaking. */
+  wrapUp(): void {
+    this.leaving = true;
+  }
+
+  private goodbye(): void {
+    if (!this.lastUser) return this.o.line.hangUp();
+    this.note("[The time for this call is over. Say so and say goodbye in one or two short sentences; the call ends after them.]");
+    this.respond({ instead: "Our time for this call is over. Goodbye!", endCall: true });
   }
 
   private checkIn(): void {
@@ -962,7 +979,7 @@ export class VoiceSession {
   /** `remembered` is what the model reads later, when that is not everything. */
   private said(text: string, interrupted: boolean, user?: AgentUser, remembered = text): AgentMessage {
     const mark = interrupted ? { interrupted } : {};
-    if (text) this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark });
+    if (text) this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark, ...(remembered === text ? {} : { answer: remembered }) });
     const content = user && this.o.group ? this.speakers.line(user, text) : remembered;
     const turn: AgentMessage = { id: `turn-${++this.n}`, role: user ? "user" : "assistant", content, ...mark };
     if (remembered) this.history.push(turn);

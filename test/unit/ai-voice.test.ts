@@ -407,6 +407,55 @@ describe("voice session", () => {
   });
 });
 
+describe("the time of a call is over", () => {
+  it("lets the agent finish, then says goodbye and hangs up", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    await c.say("Can you help me?");
+    await c.run(1200);
+    c.session.wrapUp();
+    c.answer = async function* () { yield "Our time is over, goodbye."; };
+    expect(c.hungUp).toBe(false);
+    await c.run(6000);
+    expect(c.lines.slice(-2)).toEqual(["assistant: Sure, I can do that.", "assistant: Our time is over, goodbye."]);
+    expect(c.hungUp).toBe(true);
+  });
+
+  it("does not talk over the caller", async () => {
+    const c = new Call();
+    await c.begin();
+    await c.run(1500);
+    await c.say("Can you", 400);
+    c.session.wrapUp();
+    await c.say("Can you help me?", 1500);
+    expect(c.thinks).toEqual([]);
+    await c.run(8000);
+    expect(c.hungUp).toBe(true);
+  });
+
+  it("hangs up without a word when nobody ever spoke", async () => {
+    const c = new Call();
+    await c.session.open();
+    c.session.wrapUp();
+    await c.run(100);
+    expect(c.hungUp).toBe(true);
+    expect(c.thinks).toEqual([]);
+  });
+
+  it("notes what was said without the waiting phrase", async () => {
+    const c = new Call({ filler: { thinking: "One moment.", afterMs: 300 } });
+    await c.begin();
+    await c.run(1500);
+    c.answer = async function* () { await new Promise((r) => setTimeout(r, 2000)); yield "Yes."; };
+    await c.say("Is it open?");
+    await c.run(6000);
+    const last = c.session.transcript.at(-1)!;
+    expect([last.text, last.answer]).toEqual(["One moment. Yes.", "Yes."]);
+    expect(c.session.transcript[0]).not.toHaveProperty("answer");
+  });
+});
+
 describe("voice session in a noisy room", () => {
   it("greets and answers although the room is never quiet", async () => {
     const c = new Call();

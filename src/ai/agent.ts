@@ -9,6 +9,7 @@ import { Emitter, path } from "../core/util.js";
 import { SDK_VERSION } from "../core/version.js";
 import type { ChatServer } from "../server/index.js";
 import { CallLink } from "./call.js";
+import { type EditTranscript, saveCall } from "./call-log.js";
 import { ChatEngine, type ChatOptions, isGroup, PAUSED, retry, transient, wait } from "./chat.js";
 import { resolveLLMs, resolveSTTs, resolveTTSs } from "./fallback.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
@@ -46,6 +47,25 @@ export interface CallOptions {
    * `{ checkInAfterMs: [15_000, 45_000], hangUpAfterMs: 5 * 60_000 }`. In groups the agent stays quiet.
    */
   silence?: SilenceOptions;
+  /**
+   * How many earlier messages of the chat the agent knows when it answers a call, from 0 to 100. With 0 every call starts fresh.
+   * Default 20. The portal can change it.
+   */
+  history?: number;
+  /**
+   * After a call, writes what was said into its chat: each line as a message of the person who said it, with
+   * `{ ai: true, callId, at }` in its metadata. So people can read the call later, and the agent knows about it in the chat.
+   * No agent answers these messages. A function gets the lines first and returns the ones to write, for example translated.
+   * Default false. The portal can change it. With several agents in one call, turn it on for one of them.
+   */
+  transcript?: boolean | EditTranscript;
+  /** The agent says goodbye and leaves the call after this many minutes. Default: no limit. The portal can change it. */
+  maxMinutes?: number;
+  /**
+   * End the call for everybody when the agent leaves it, also when it lost the connection for good. For calls that make no
+   * sense without the agent. Default false: a group call goes on without it.
+   */
+  endForAll?: boolean;
 }
 
 export interface AgentOptions {
@@ -102,6 +122,9 @@ const API = "https://api.byotalk.com";
 const REALTIME = "wss://rt.byotalk.com";
 const HEARTBEAT_MS = 60_000;
 const CALL_HISTORY = 20;
+/** When the agent stops: for the transcripts of its last calls. */
+const CLOSING_MS = 10_000;
+const DAY_MS = 86_400_000;
 const CALL_CLAIM_SECONDS = 15;
 const CLAIM_POLL_MS = 2_000;
 /** Longer than a call rings. */
@@ -123,6 +146,8 @@ export class ByotalkAgent {
   /** Calls being answered. Aborted when the call does not ring any more, or the agent stops. */
   private readonly ringing = new Map<string, AbortController>();
   private readonly answering = new Set<Promise<void>>();
+  /** What is left to do for calls that are over. */
+  private readonly closing = new Set<Promise<void>>();
   /** Calls that count for `maxConcurrent`, from before the agent joins until they end. */
   private readonly slots = new Set<string>();
   private full = false;
@@ -170,7 +195,12 @@ export class ByotalkAgent {
       tools: o.tools ?? [],
       instructions: o.instructions ?? "",
       context: o.context,
-      settings: o.settings ?? {},
+      settings: {
+        callHistory: o.calls?.history ?? null,
+        callTranscript: o.calls?.transcript === undefined ? null : !!o.calls.transcript,
+        maxCallMinutes: o.calls?.maxMinutes ?? null,
+        ...o.settings,
+      },
       voices: new Set((o.voices ?? []).map((v) => v.id)),
       toolFiller: !!o.calls && fillersOf(o.calls.filler).tool.length > 0,
       onError,
@@ -222,6 +252,9 @@ export class ByotalkAgent {
     await Promise.all([this.chat.stop(graceMs), Promise.race([Promise.all(this.answering).then(() => Promise.all([...this.links.values()].map((l) => l.done))), late])]);
     clearTimeout(timer);
     await Promise.all([...this.links.values()].map((l) => l.hangUp()));
+    const enough = new Promise<void>((r) => (timer = setTimeout(r, CLOSING_MS)));
+    await Promise.race([Promise.all(this.closing), enough]);
+    clearTimeout(timer);
     this.disconnect();
   }
 
@@ -455,7 +488,11 @@ export class ByotalkAgent {
     this.slots.add(call.id);
     if (!(await this.claim(call.id, signal))) return null;
 
-    const [caller, history] = await Promise.all([mind.user(call.createdBy), this.chat.history(call.conversationId, group, CALL_HISTORY).catch(() => [])]);
+    const known = Math.min(100, Math.max(0, Math.floor(settings.callHistory ?? CALL_HISTORY)));
+    const [caller, history] = await Promise.all([
+      mind.user(call.createdBy),
+      known ? this.chat.history(call.conversationId, group, known).catch(() => []) : [],
+    ]);
     if (signal.aborted) return null;
     const link: CallLink = new CallLink({
       call,
@@ -470,6 +507,7 @@ export class ByotalkAgent {
       detector: calls.detector,
       filler: calls.filler,
       silence: calls.silence,
+      ...(settings.maxCallMinutes! > 0 ? { maxMs: Math.min(settings.maxCallMinutes! * 60_000, DAY_MS) } : {}),
       sounds: this.sounds,
       onTurn: (timing, user) => this.tell("call_turn", { ...timing, callId: call.id, conversationId: call.conversationId, user }),
       settings: () => mind.settings(),
@@ -496,10 +534,28 @@ export class ByotalkAgent {
       this.links.delete(call.id);
       this.free(call.id);
       mind.forget(call.id);
+      const work = this.close(call, transcript).finally(() => this.closing.delete(work));
+      this.closing.add(work);
       this.tell("call_ended", { ...about, transcript });
     });
     this.tell("call_started", about);
     return link;
+  }
+
+  /** After a call. Never rejects. */
+  private async close(call: CallInfo, transcript: TranscriptEntry[]): Promise<void> {
+    const { server, userId: agentId, calls = {} } = this.o;
+    const { id: callId, conversationId } = call;
+    const failed = (message: string) => (cause: unknown) => this.report(new AgentError("call_failed", message, { cause }));
+    const save = async () => {
+      if (!(await this.mind.settings()).callTranscript) return;
+      const edit = typeof calls.transcript === "function" ? { edit: calls.transcript } : {};
+      await saveCall({ server, agentId, callId, conversationId, transcript, ...edit });
+    };
+    await Promise.all([
+      calls.endForAll ? retry(() => server.calls.end(callId), RETRY_MS).catch(failed("The call could not be ended for everybody")) : null,
+      save().catch(failed("The transcript of a call could not be written into its chat")),
+    ]);
   }
 
   /**
