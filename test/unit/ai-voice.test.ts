@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CALL_RATE, FRAME_SAMPLES } from "../../src/ai/audio.js";
 import { guard, TimeoutError, within } from "../../src/ai/flow.js";
-import { isInvented } from "../../src/ai/text.js";
-import { AgentError, type AgentSettings, type AgentUser } from "../../src/ai/types.js";
+import { isInvented, isMadeUp, isUnsure } from "../../src/ai/text.js";
+import { strictDetector } from "../../src/ai/turns.js";
+import { AgentError, type AgentSettings, type AgentUser, type STTRequest } from "../../src/ai/types.js";
 import { type Filler, type SilenceOptions, type ThinkRequest, type TurnTiming, SoundCache, VoiceSession } from "../../src/ai/voice.js";
 
 const none: AgentSettings = {
@@ -23,6 +24,7 @@ class Call {
   heardNow: string | Error = "";
   /** Requests to speech to text. */
   asked = 0;
+  strict: boolean | undefined;
   /** How long speech to text takes. */
   sttMs = 0;
   answer: (r: ThinkRequest) => AsyncIterable<string> = async function* () { yield "Sure, I can do that."; };
@@ -40,7 +42,7 @@ class Call {
 
   readonly timings: TurnTiming[] = [];
 
-  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: Filler; silence?: SilenceOptions; sounds?: SoundCache } = {}) {
+  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: Filler; silence?: SilenceOptions; sounds?: SoundCache; strict?: boolean } = {}) {
     Object.assign(this.settings, o.settings);
     this.session = new VoiceSession({
       line: {
@@ -48,7 +50,7 @@ class Call {
         clear: async () => this.queue.splice(0).length,
         hangUp: () => { this.hungUp = true; this.session.stop(); },
       },
-      stt: { kind: "byotalk-stt", name: "fake", transcribe: async () => { this.asked++; const heard = this.heardNow; if (this.sttMs) await new Promise((r) => setTimeout(r, this.sttMs)); if (heard instanceof Error) throw heard; return heard; } } as never,
+      stt: { kind: "byotalk-stt", name: "fake", transcribe: async (r: STTRequest) => { this.asked++; this.strict = r.strict; const heard = this.heardNow; if (this.sttMs) await new Promise((r) => setTimeout(r, this.sttMs)); if (heard instanceof Error) throw heard; return heard; } } as never,
       tts: {
         kind: "byotalk-tts", name: "fake",
         speak: (r: { text: string }) => sing(this, r.text),
@@ -61,6 +63,7 @@ class Call {
       ...(o.filler ? { filler: o.filler } : {}),
       ...(o.silence ? { silence: o.silence } : {}),
       ...(o.sounds ? { sounds: o.sounds } : {}),
+      ...(o.strict ? { strict: true } : {}),
     });
   }
 
@@ -891,6 +894,58 @@ describe("invented transcripts", () => {
   it("are told from speech", () => {
     for (const t of ["Thank you for watching.", "[Music]", "(coughs)", "Subtitles by the Amara.org community", "♪ ♪", "..."]) expect(isInvented(t), t).toBe(true);
     for (const t of ["Thank you.", "Hello?", "हाँ", "I watch (a lot of) films", "42", "", "How do I subscribe?"]) expect(isInvented(t), t).toBe(false);
+  });
+});
+
+describe("strict about noise", () => {
+  it("tells text that does not fit the sound", () => {
+    expect(isMadeUp("I want to book a table for two people tomorrow evening at seven", 1)).toBe(true);
+    expect(isMadeUp("I want to book a table for two people tomorrow evening at seven", 4)).toBe(false);
+    expect(isMadeUp("a b c ".repeat(8), 30)).toBe(true);
+    expect(isMadeUp("no no no no", 2)).toBe(false);
+    expect(isMadeUp("", 0)).toBe(false);
+  });
+
+  it("wants more certainty for what recognizers write when nobody speaks", () => {
+    expect(isUnsure("Thank you.", -0.6)).toBe(true);
+    expect(isUnsure("Thank you.", -0.3)).toBe(false);
+    expect(isUnsure("Book a table.", -0.6)).toBe(false);
+    expect(isUnsure("Book a table.", -0.9)).toBe(true);
+  });
+
+  it("hears a voice, but not a knock or a loud hiss", () => {
+    const listen = (sound: (i: number) => number, ms = 1000) => {
+      const hear = strictDetector();
+      const quiet = (i: number) => (i % 7) - 3;
+      let voiced = 0;
+      for (let f = 0; f < 50 + ms / 20; f++) {
+        const frame = Int16Array.from({ length: FRAME_SAMPLES }, (_, i) => (f < 50 ? quiet : sound)((f - 50) * FRAME_SAMPLES + i));
+        if (hear(frame)) voiced++;
+      }
+      return voiced * 20;
+    };
+    expect(listen((i) => 6000 * Math.sin((2 * Math.PI * 200 * i) / CALL_RATE))).toBeGreaterThan(800);
+    const r = random();
+    expect(listen(() => 6000 * r())).toBe(0);
+    const k = random();
+    expect(listen((i) => 20000 * Math.exp(-i / (CALL_RATE * 0.02)) * k())).toBe(0);
+  });
+
+  it("drops made-up text in a call and tells the recognizer", async () => {
+    const madeUp = "please call me back and please call me back and please call me back and please call me back";
+    for (const strict of [true, false]) {
+      const c = new Call({ strict });
+      await c.begin();
+      await c.run(1500);
+      await c.say(madeUp);
+      await c.run(3000);
+      expect(c.strict).toBe(strict ? true : undefined);
+      expect(c.thinks).toHaveLength(strict ? 0 : 1);
+      await c.say("Book a table for two.", 1500);
+      await c.run(3000);
+      expect(c.thinks).toHaveLength(strict ? 1 : 2);
+      c.session.stop();
+    }
   });
 });
 

@@ -3,8 +3,8 @@
 import { CALL_RATE, dbfs, encodeWav, fade, FRAME_MS, FRAME_SAMPLES, Framer, Leveller, Resampler, rms, STT_RATE, toInt16 } from "./audio.js";
 import { guard, statusOf, STT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS, within } from "./flow.js";
 import { Speakers } from "./mind.js";
-import { isBackchannel, isInvented, SentenceChunker, speakable } from "./text.js";
-import { Ear, energyDetector, type VoiceDetector } from "./turns.js";
+import { isBackchannel, isInvented, isMadeUp, SentenceChunker, speakable } from "./text.js";
+import { Ear, energyDetector, strictDetector, type VoiceDetector } from "./turns.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentUser, type SpeechToText, type TextToSpeech } from "./types.js";
 
 export interface Line {
@@ -95,6 +95,8 @@ export interface VoiceOptions {
   /** Earlier chat messages of the same conversation. */
   history: AgentMessage[];
   detector?: () => VoiceDetector;
+  /** Only takes clear voices and text the model is sure about for speech. */
+  strict?: boolean;
   /** Said when an answer takes long, for example "One moment, please." */
   filler?: Filler;
   silence?: SilenceOptions;
@@ -447,7 +449,7 @@ export class VoiceSession {
     const known = this.ears.get(stream);
     if (known) return known;
     const ear = new Ear({
-      detector: (this.o.detector ?? energyDetector)(),
+      detector: (this.o.detector ?? (this.o.strict ? strictDetector : energyDetector))(),
       transcribe: (pcm, signal) => this.transcribe(pcm, signal),
       pauseMs: () => this.settings.pauseMs ?? 600,
       finishedPauseMs: () => this.settings.pauseMs ?? FINISHED_PAUSE_MS,
@@ -502,9 +504,9 @@ export class VoiceSession {
       const began = performance.now();
       const either = AbortSignal.any([signal, timeout.signal]);
       try {
-        const text = await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, signal: either }), { signal, ms: STT_TIMEOUT_MS });
+        const text = await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, ...(this.o.strict ? { strict: true } : {}), signal: either }), { signal, ms: STT_TIMEOUT_MS });
         this.sttMs = performance.now() - began;
-        return isInvented(text) ? "" : text;
+        return isInvented(text) || (this.o.strict && isMadeUp(text, pcm.length / STT_RATE)) ? "" : text;
       } catch (err) {
         if (signal.aborted) throw err;
         const limited = statusOf(err) === 429;

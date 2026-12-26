@@ -10,6 +10,6 @@ export type { VoiceDetector } from "./turns.js";
 export { AgentError } from "./types.js";
 export type {
   AgentChannel, AgentMessage, AgentSettings, AgentTool, AgentUser, AudioSource, Brain, FrameworkModel, LLM, LLMFunction, LLMRequest,
-  OpenAICompatible, SpeechToText, STT, STTFunction, STTRequest, TextToSpeech, ToolContext, TTS, TTSFunction, TTSRequest, TurnInfo, Voice,
+  OpenAICompatible, SpeechToText, STT, STTBackup, STTFunction, STTRequest, TextToSpeech, ToolContext, TTS, TTSFunction, TTSRequest, TurnInfo, Voice,
 } from "./types.js";
 export type { Filler, FillerOptions, SilenceOptions, TranscriptEntry, TurnTiming } from "./voice.js";

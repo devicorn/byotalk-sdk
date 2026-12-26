@@ -2,7 +2,7 @@
 import { isEndpoint, isRecord, resolveLLM } from "./brain.js";
 import { guard, IDLE_TIMEOUT_MS, statusOf, TEXT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS } from "./flow.js";
 import { resolveSTT, resolveTTS } from "./speech.js";
-import { AgentError, type Brain, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS } from "./types.js";
+import { AgentError, type Brain, type LLM, type SpeechToText, type STT, type STTBackup, type TextToSpeech, type TTS } from "./types.js";
 
 /** How long a provider that failed is tried last. */
 const LIMITED_MS = 60_000;
@@ -24,6 +24,11 @@ interface Attempt<P, T> {
   signal: AbortSignal;
   /** The time the caller allows for the first answer, shared by all providers. */
   ms: number;
+}
+
+interface Race<T> extends STTBackup {
+  /** True for an answer that says that there was nothing. */
+  empty: (answer: T) => boolean;
 }
 
 class Chain<P extends { readonly name: string }> {
@@ -75,12 +80,13 @@ class Chain<P extends { readonly name: string }> {
    * For work without side effects: the next provider starts when one fails or is slow, and the first answer wins.
    * The caller limits the whole time through `signal`.
    */
-  race<T>(open: (provider: P, signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+  race<T>(open: (provider: P, signal: AbortSignal) => Promise<T>, signal: AbortSignal, { afterMs = HEDGE_MS, keepFirst = false, empty }: Race<T>): Promise<T> {
     const order = this.order();
     const cut = new AbortController();
     const either = AbortSignal.any([signal, cut.signal]);
     const running = new Set<P>();
     let started = 0;
+    let nothing: { answer: T } | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     return new Promise<T>((resolve, reject) => {
       const end = () => {
@@ -96,7 +102,7 @@ class Chain<P extends { readonly name: string }> {
         clearTimeout(timer);
         const p = order[started++]!;
         running.add(p);
-        if (started < order.length) timer = setTimeout(start, HEDGE_MS);
+        if (started < order.length && afterMs !== false) timer = setTimeout(start, afterMs);
         Promise.resolve()
           .then(() => {
             either.throwIfAborted();
@@ -107,9 +113,14 @@ class Chain<P extends { readonly name: string }> {
               if (either.aborted) return;
               this.works(p);
               running.delete(p);
+              const earlier = [...running].some((x) => order.indexOf(x) < order.indexOf(p));
+              if (keepFirst && earlier && empty(answer)) {
+                nothing = { answer };
+                return;
+              }
               // They had a head start and still lost, so the winner goes first for a while.
               for (const slow of running) {
-                if (order.indexOf(slow) > order.indexOf(p)) continue;
+                if (keepFirst || order.indexOf(slow) > order.indexOf(p)) continue;
                 this.rest(slow, FAILED_MS);
                 this.report(new AgentError(this.code, `"${slow.name}" was slow, "${p.name}" answered first`));
               }
@@ -126,7 +137,8 @@ class Chain<P extends { readonly name: string }> {
                 start();
               } else if (!running.size) {
                 end();
-                reject(e as Error);
+                if (nothing) resolve(nothing.answer);
+                else reject(e as Error);
               }
             },
           );
@@ -214,7 +226,7 @@ async function* words(source: AsyncIterable<string>): AsyncGenerator<string> {
   for await (const t of source) if (t) yield t;
 }
 
-export function resolveSTTs(stt: STT | STT[], report: Report): SpeechToText {
+export function resolveSTTs(stt: STT | STT[], report: Report, backup: STTBackup = {}): SpeechToText {
   const list = resolved("stt", stt, resolveSTT);
   if (list.length === 1) return list[0]!;
   const chain = new Chain(list, "stt_failed", report);
@@ -222,7 +234,7 @@ export function resolveSTTs(stt: STT | STT[], report: Report): SpeechToText {
     kind: "byotalk-stt",
     name: chain.name,
     // No words in the audio is an answer too.
-    transcribe: (req) => chain.race((p, signal) => p.transcribe({ ...req, signal }), req.signal),
+    transcribe: (req) => chain.race((p, signal) => p.transcribe({ ...req, signal }), req.signal, { ...backup, empty: (text) => !text.trim() }),
   };
 }
 

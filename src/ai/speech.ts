@@ -2,6 +2,7 @@
 import { AudioDecoder } from "./audio.js";
 import { endpointHeaders, endpointUrl, failure, isAiSdkModel, isEndpoint, isRecord } from "./brain.js";
 import { AgentError, type AudioSource, type OpenAICompatible, type SpeechToText, type STT, type STTFunction, type STTRequest, type TextToSpeech, type TTS, type TTSFunction, type TTSRequest } from "./types.js";
+import { isUnsure } from "./text.js";
 
 type Rec = Record<string, unknown>;
 type Options = Record<string, unknown>;
@@ -67,10 +68,13 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
     kind: "byotalk-stt",
     name: e.model,
     async transcribe(req: STTRequest) {
+      // Whisper models can say how sure they are.
+      const sure = !!req.strict && /whisper/i.test(e.model);
       const form = new FormData();
       form.set("file", new Blob([req.wav as Uint8Array<ArrayBuffer>], { type: "audio/wav" }), "speech.wav");
       form.set("model", e.model);
-      form.set("response_format", "json");
+      form.set("response_format", sure ? "verbose_json" : "json");
+      if (sure) form.set("temperature", "0");
       // Models that take several languages refuse a request that has `language` too.
       if (req.language && !e.body?.languages) form.set("language", isoLanguage(req.language));
       for (const [k, v] of Object.entries(e.body ?? {})) {
@@ -88,9 +92,25 @@ function endpointSTT(e: OpenAICompatible): SpeechToText {
       if (!res.ok) throw new AgentError("stt_failed", await failure("The speech recognition endpoint", res, e.apiKey), { cause: { status: res.status } });
       const r: unknown = await res.json();
       if (!isRecord(r) || typeof r.text !== "string") throw new AgentError("stt_failed", "The speech recognition endpoint returned no text");
-      return r.text.trim();
+      const text = r.text.trim();
+      const certainty = sure ? certaintyOf(r.segments) : undefined;
+      return certainty !== undefined && isUnsure(text, certainty) ? "" : text;
     },
   };
+}
+
+/** How sure a Whisper model is of the whole text, longer parts counting more. */
+function certaintyOf(segments: unknown): number | undefined {
+  if (!Array.isArray(segments)) return undefined;
+  let sum = 0;
+  let time = 0;
+  for (const s of segments as unknown[]) {
+    if (!isRecord(s) || typeof s.avg_logprob !== "number") continue;
+    const seconds = Math.max(Number(s.end) - Number(s.start) || 0, 0.1);
+    sum += s.avg_logprob * seconds;
+    time += seconds;
+  }
+  return time ? sum / time : undefined;
 }
 
 // ------------------------------------------------------------------ text to speech

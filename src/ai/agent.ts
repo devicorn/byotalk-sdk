@@ -15,7 +15,7 @@ import { resolveLLMs, resolveSTTs, resolveTTSs } from "./fallback.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
 import { loadOpus } from "./opus.js";
 import type { VoiceDetector } from "./turns.js";
-import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
+import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type STTBackup, type TextToSpeech, type TTS, type Voice } from "./types.js";
 import { type Filler, type SilenceOptions, SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession, fillersOf } from "./voice.js";
 
 export interface CallOptions {
@@ -28,6 +28,14 @@ export interface CallOptions {
   maxConcurrent?: number;
   /** Replaces the built-in detection of speech, for example with a neural model. */
   detector?: () => VoiceDetector;
+  /**
+   * For callers in loud places. With `"strict"` the agent takes only clear voices for speech and drops text that the speech
+   * recognition made up from noise: taps, wind and people in the background interrupt it less often. It does not hear
+   * whispering then. Default `"normal"`.
+   */
+  noise?: "normal" | "strict";
+  /** With several providers in `stt`: when the next one is asked. By default when one fails or takes longer than 1.2 seconds. */
+  sttBackup?: STTBackup;
   /**
    * The model for calls, when it should not be the one for chat. On a call the first words must come within a second or two,
    * so use a fast model here, or the same model with little or no reasoning. Default: `llm`.
@@ -180,7 +188,7 @@ export class ByotalkAgent {
     const callBrain = o.calls && o.calls.llm ? resolveLLMs(o.calls.llm, onError) : brain;
     if (o.tools?.length && !callBrain.tools) throw invalid("The model in `calls.llm` runs its own tools. Add your tools to the graph or agent instead of `tools`");
     this.llmName = brain.name;
-    this.stt = o.stt ? resolveSTTs(o.stt, onError) : null;
+    this.stt = o.stt ? resolveSTTs(o.stt, onError, o.calls ? o.calls.sttBackup : undefined) : null;
     this.tts = o.tts ? resolveTTSs(o.tts, onError) : null;
     this.WS = o.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
     this.name = o.name ?? o.userId;
@@ -505,6 +513,7 @@ export class ByotalkAgent {
       stt,
       tts,
       detector: calls.detector,
+      strict: calls.noise === "strict",
       filler: calls.filler,
       silence: calls.silence,
       ...(settings.maxCallMinutes! > 0 ? { maxMs: Math.min(settings.maxCallMinutes! * 60_000, DAY_MS) } : {}),

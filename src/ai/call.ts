@@ -19,6 +19,7 @@ export interface CallLinkOptions {
   stt: SpeechToText;
   tts: TextToSpeech;
   detector?: (() => VoiceDetector) | undefined;
+  strict?: boolean;
   filler?: Filler | undefined;
   silence?: SilenceOptions | undefined;
   /** The agent says goodbye and leaves after this time. */
@@ -90,6 +91,7 @@ export class CallLink {
       group: o.group,
       history: o.history,
       ...(o.detector ? { detector: o.detector } : {}),
+      ...(o.strict ? { strict: true } : {}),
       ...(o.filler ? { filler: o.filler } : {}),
       ...(o.silence ? { silence: o.silence } : {}),
       ...(o.sounds ? { sounds: o.sounds } : {}),

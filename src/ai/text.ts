@@ -174,6 +174,33 @@ export function isInvented(text: string): boolean {
   return INVENTED.test(t) || (t !== "" && !/[\p{L}\p{N}]/u.test(t.replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪[^♪]*♪?/gu, "")));
 }
 
+/** Nobody says more letters in a second than this. */
+const LETTERS_PER_SECOND = 32;
+
+/**
+ * For `calls.noise: "strict"`: text that does not fit the sound. Recognizers sometimes repeat one phrase over and over,
+ * or write far more words than anyone can say in that time.
+ */
+export function isMadeUp(text: string, seconds: number): boolean {
+  const letters = text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+  if (seconds > 0 && letters > 40 && letters / seconds > LETTERS_PER_SECOND) return true;
+  const w = words(text);
+  if (w.length < 12) return false;
+  const threes = w.slice(2).map((x, i) => `${w[i]!} ${w[i + 1]!} ${x}`);
+  return new Set(threes).size < threes.length / 2;
+}
+
+/** The certainty of Whisper models (average log probability): noise lies at -0.8 and below, speech at -0.5 and above. */
+const UNSURE = -0.8;
+/** What they write most often when nobody speaks needs more certainty. */
+const UNSURE_FILLER = -0.5;
+const FILLER = /^(ok(ay)?|you|(ok(ay)? )?thank(s| you)( (very|so) much)?|(good)?bye|so|the|शुक्रिया|धन्यवाद)$/;
+
+/** For `calls.noise: "strict"`: true when the model that wrote `text` was hardly sure of it. */
+export function isUnsure(text: string, certainty: number): boolean {
+  return certainty < (FILLER.test(words(text).join(" ")) ? UNSURE_FILLER : UNSURE);
+}
+
 /** "hmm", "ok", "haan": the listener follows, and does not want to take over. */
 export function isBackchannel(text: string): boolean {
   const w = words(text);

@@ -106,7 +106,19 @@ export interface STTRequest {
   sampleRate: number;
   /** From the settings, e.g. `hi-IN`. Undefined: let the provider detect it. */
   language?: string;
+  /** True with `calls.noise: "strict"`: rather return "" than words you are not sure about. */
+  strict?: boolean;
   signal: AbortSignal;
+}
+/** When the next provider of a list in `stt` is asked. */
+export interface STTBackup {
+  /** The next one is asked too when there is no answer after this time. `false`: only when one fails. Default 1200. */
+  afterMs?: number | false;
+  /**
+   * True when the first one is the best and the others only help out: being slow once does not cost it its place, and
+   * while it still listens, "nobody spoke" from another one does not count. Default false: the faster one goes first for a while.
+   */
+  keepFirst?: boolean;
 }
 export type STTFunction = (req: STTRequest) => MaybePromise<string | { text: string }>;
 
