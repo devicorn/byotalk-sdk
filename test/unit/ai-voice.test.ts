@@ -3,7 +3,7 @@ import { CALL_RATE, FRAME_SAMPLES } from "../../src/ai/audio.js";
 import { guard, TimeoutError, within } from "../../src/ai/flow.js";
 import { isInvented } from "../../src/ai/text.js";
 import { AgentError, type AgentSettings, type AgentUser } from "../../src/ai/types.js";
-import { type Filler, type ThinkRequest, type TurnTiming, SoundCache, VoiceSession } from "../../src/ai/voice.js";
+import { type Filler, type SilenceOptions, type ThinkRequest, type TurnTiming, SoundCache, VoiceSession } from "../../src/ai/voice.js";
 
 const none: AgentSettings = {
   chatEnabled: null, callsEnabled: null, rules: null, greeting: null, fallback: null, language: null, voice: null,
@@ -40,7 +40,7 @@ class Call {
 
   readonly timings: TurnTiming[] = [];
 
-  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: Filler; sounds?: SoundCache } = {}) {
+  constructor(o: { group?: boolean; settings?: Partial<AgentSettings>; filler?: Filler; silence?: SilenceOptions; sounds?: SoundCache } = {}) {
     Object.assign(this.settings, o.settings);
     this.session = new VoiceSession({
       line: {
@@ -59,6 +59,7 @@ class Call {
       onError: (e) => void this.errors.push(e),
       onTurn: (t) => void this.timings.push(t),
       ...(o.filler ? { filler: o.filler } : {}),
+      ...(o.silence ? { silence: o.silence } : {}),
       ...(o.sounds ? { sounds: o.sounds } : {}),
     });
   }
@@ -502,6 +503,37 @@ describe("voice session with a slow answer", () => {
     expect(c.thinks).toHaveLength(3);
     expect(heard(c).join()).toContain("Are you still there?");
     expect(heard(c).join()).not.toContain("One moment");
+    c.session.stop();
+  });
+
+  it("gives a silent caller the time that is set, and hangs up only after it", async () => {
+    const c = new Call({ silence: { checkInAfterMs: [15_000, 40_000], hangUpAfterMs: 60_000, instructions: "Carry on with your idea." } });
+    c.answer = async function* () { yield "Here is one more idea."; };
+    await c.begin();
+    await c.run(14_000);
+    expect(c.thinks).toHaveLength(0);
+    await c.run(8_000);
+    expect(c.thinks).toHaveLength(1);
+    expect(c.thinks[0]!.messages.at(-1)!.content).toBe("[The caller has been silent for a while. Carry on with your idea.]");
+    await c.run(30_000);
+    expect(c.thinks).toHaveLength(1);
+    await c.run(15_000);
+    expect(c.thinks).toHaveLength(2);
+    await c.run(50_000);
+    expect(c.thinks).toHaveLength(2);
+    expect(c.hungUp).toBe(false);
+    await c.run(20_000);
+    expect(c.thinks).toHaveLength(3);
+    expect(c.hungUp).toBe(true);
+    c.session.stop();
+  });
+
+  it("stays in a silent call for good when it is told to", async () => {
+    const c = new Call({ silence: { checkInAfterMs: [], hangUpAfterMs: false } });
+    await c.begin();
+    await c.run(300_000);
+    expect(c.thinks).toHaveLength(0);
+    expect(c.hungUp).toBe(false);
     c.session.stop();
   });
 

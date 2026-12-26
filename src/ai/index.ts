@@ -11,4 +11,4 @@ export type {
   AgentChannel, AgentMessage, AgentSettings, AgentTool, AgentUser, AudioSource, Brain, FrameworkModel, LLM, LLMFunction, LLMRequest,
   OpenAICompatible, SpeechToText, STT, STTFunction, STTRequest, TextToSpeech, ToolContext, TTS, TTSFunction, TTSRequest, TurnInfo, Voice,
 } from "./types.js";
-export type { Filler, FillerOptions, TranscriptEntry, TurnTiming } from "./voice.js";
+export type { Filler, FillerOptions, SilenceOptions, TranscriptEntry, TurnTiming } from "./voice.js";

@@ -68,6 +68,18 @@ export interface TurnTiming {
   speakMs: number;
 }
 
+export interface SilenceOptions {
+  /**
+   * How long the caller may be quiet before the agent speaks up. Of several, the first is for the first time, and so on:
+   * `[15_000, 40_000]` checks in twice. `[]` never does. Default `[12_000, 12_000]`.
+   */
+  checkInAfterMs?: number | number[];
+  /** How long the caller may be quiet after the last check-in before the agent says goodbye and hangs up. `false`: never. Default 12 000. */
+  hangUpAfterMs?: number | false;
+  /** What the agent is told to do when it checks in. Default: ask briefly whether they are still there. */
+  instructions?: string;
+}
+
 export interface VoiceOptions {
   line: Line;
   stt: SpeechToText;
@@ -83,6 +95,7 @@ export interface VoiceOptions {
   detector?: () => VoiceDetector;
   /** Said when an answer takes long, for example "One moment, please." */
   filler?: Filler;
+  silence?: SilenceOptions;
   /** Sound of fixed sentences, shared by the calls of an agent. */
   sounds?: SoundCache;
   onTurn?: (timing: TurnTiming, user: AgentUser) => void;
@@ -92,7 +105,9 @@ export interface VoiceOptions {
 const AHEAD_MS = 300;
 const BETWEEN_SENTENCES = 5;
 const PRIME_MS = 400;
-const IDLE_MS = 12_000;
+/** Quiet time before each question to a silent caller, and before the goodbye after the last one. */
+const CHECK_IN_MS = [12_000, 12_000];
+const HANG_UP_MS = 12_000;
 const STT_LIMITED_MS = 60_000;
 const MAX_FAILURES = 3;
 const FOLLOW_UP_MS = 10_000;
@@ -333,6 +348,7 @@ export class VoiceSession {
   private sttLimitedUntil = 0;
   private sttMs = 0;
   private checkIns = 0;
+  private readonly checkInAfter: number[];
   private quietSince = 0;
   private lastReplyAt = -Infinity;
   private fallbackSound: { text: string; frames: Int16Array[] } | null = null;
@@ -351,6 +367,7 @@ export class VoiceSession {
     this.history = [...o.history];
     this.sounds = o.sounds ?? new SoundCache();
     this.fillers = fillersOf(o.filler);
+    this.checkInAfter = [o.silence?.checkInAfterMs ?? CHECK_IN_MS].flat();
   }
 
   /** Starts listening. With `caller`, the greeting is prepared at once, so that it is ready when the call has connected. */
@@ -619,7 +636,7 @@ export class VoiceSession {
       this.quietSince = now;
     } else if (this.busy || [...this.ears.values()].some((e) => e.ear.talking && !e.ignored)) {
       this.quietSince = now;
-    } else if (this.started && !this.o.group && now - this.quietSince > IDLE_MS) {
+    } else if (this.started && !this.o.group && now - this.quietSince > this.patience()) {
       this.checkIn();
     }
   }
@@ -676,12 +693,19 @@ export class VoiceSession {
     else this.queued.set(user.id, { user, turns: [turn] });
   }
 
+  /** How long the caller may stay quiet now. */
+  private patience(): number {
+    const hangUp = this.o.silence?.hangUpAfterMs ?? HANG_UP_MS;
+    return this.checkInAfter[this.checkIns] ?? (hangUp === false ? Infinity : hangUp);
+  }
+
   private checkIn(): void {
-    if (++this.checkIns > 2) {
+    if (this.checkIns++ >= this.checkInAfter.length) {
       this.note("[The caller has not answered. Say goodbye in one sentence; the call ends after it.]");
       this.respond({ instead: "I cannot hear you, so I will hang up now. Goodbye!", endCall: true });
     } else {
-      this.note("[The caller has been silent for a while. Ask briefly whether they are still there.]");
+      const what = this.o.silence?.instructions?.trim() || "Ask briefly whether they are still there.";
+      this.note(`[The caller has been silent for a while. ${what}]`);
       this.respond({ instead: "Are you still there?" });
     }
   }

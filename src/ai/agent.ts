@@ -15,7 +15,7 @@ import { cleanName, type ContextSource, Mind } from "./mind.js";
 import { loadOpus } from "./opus.js";
 import type { VoiceDetector } from "./turns.js";
 import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
-import { type Filler, SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession, fillersOf } from "./voice.js";
+import { type Filler, type SilenceOptions, SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession, fillersOf } from "./voice.js";
 
 export interface CallOptions {
   /**
@@ -40,6 +40,12 @@ export interface CallOptions {
    * hear "One moment" before every answer: `{ thinking: ["Hmm.", "Okay."], tool: "Let me check that.", afterMs: 1200 }`.
    */
   filler?: Filler;
+  /**
+   * What happens when the caller says nothing. By default the agent asks twice whether they are still there and then hangs up,
+   * after 12 seconds each. Give people more time when they look at something during the call:
+   * `{ checkInAfterMs: [15_000, 45_000], hangUpAfterMs: 5 * 60_000 }`. In groups the agent stays quiet.
+   */
+  silence?: SilenceOptions;
 }
 
 export interface AgentOptions {
@@ -463,6 +469,7 @@ export class ByotalkAgent {
       tts,
       detector: calls.detector,
       filler: calls.filler,
+      silence: calls.silence,
       sounds: this.sounds,
       onTurn: (timing, user) => this.tell("call_turn", { ...timing, callId: call.id, conversationId: call.conversationId, user }),
       settings: () => mind.settings(),

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0
+
+### Added
+
+- AI agents: `calls.silence` decides what happens when a caller says nothing: when the agent checks in (`checkInAfterMs`), what it does then (`instructions`) and when it hangs up (`hangUpAfterMs`, or `false` for never). Before, it always asked twice whether the caller is still there and hung up after about 36 seconds, also when people only looked at something on their screen. Without the option nothing changes.
+
 ## 0.11.0
 
 ### Added
