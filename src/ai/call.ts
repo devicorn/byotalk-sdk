@@ -19,8 +19,11 @@ export interface CallLinkOptions {
   stt: SpeechToText;
   tts: TextToSpeech;
   detector?: (() => VoiceDetector) | undefined;
+  strict?: boolean;
   filler?: Filler | undefined;
   silence?: SilenceOptions | undefined;
+  /** The agent says goodbye and leaves after this time. */
+  maxMs?: number | undefined;
   sounds?: SoundCache | undefined;
   onTurn?: (timing: TurnTiming, user: AgentUser) => void;
   settings: () => Promise<AgentSettings>;
@@ -38,6 +41,8 @@ const REJOIN_MS = 30_000;
 const SETTLE_MS = 200;
 const NO_MICROPHONE_MS = 1_500;
 const NOBODY_MS = 45_000;
+/** For the last words when the time of a call is over. */
+const GOODBYE_MS = 30_000;
 /** After the last person left: somebody whose app restarts may come back. */
 const ALONE_MS = 5_000;
 const CLOSED_ENDED = 4000;
@@ -86,6 +91,7 @@ export class CallLink {
       group: o.group,
       history: o.history,
       ...(o.detector ? { detector: o.detector } : {}),
+      ...(o.strict ? { strict: true } : {}),
       ...(o.filler ? { filler: o.filler } : {}),
       ...(o.silence ? { silence: o.silence } : {}),
       ...(o.sounds ? { sounds: o.sounds } : {}),
@@ -107,6 +113,10 @@ export class CallLink {
       this.opened = true;
       if (this.greet) this.session.start(this.o.caller);
       this.after(NOBODY_MS, () => void this.leaveIfAlone());
+      if (this.o.maxMs) {
+        this.after(this.o.maxMs, () => this.session.wrapUp());
+        this.after(this.o.maxMs + GOODBYE_MS, () => void this.hangUp());
+      }
     } catch (e) {
       if (this.over) return; // the caller hung up meanwhile
       await this.hangUp();

@@ -73,6 +73,26 @@ There is nothing else to set up: no polyfill, no native code. Two optional packa
 
 Voice and video: see [Calls in React Native](#calls-in-react-native).
 
+## React hooks
+
+`byotalk/react` works in React and React Native, from React 18.
+
+```tsx
+import { useConversation } from "byotalk/react";
+
+function Room({ chat, id }) {
+  const { messages, loading, hasOlder, send, retry, loadOlder, markRead } = useConversation(chat, id, { offline: true });
+  // messages: oldest first, with the ones that are still being sent or have failed
+  // send({ text: "Hi" }) shows at once, also without a connection; retry(message.clientMsgId) sends a failed one again
+}
+```
+
+- `offline: true` keeps the newest 50 messages of a conversation on the device (`{ keep: 200 }` for more, up to 500). It uses the `persistence` of the chat: `localStoragePersistence()` in a browser, `mmkvPersistence()` or `asyncStoragePersistence()` in React Native. Without one, nothing outlives a restart.
+- Pass `userId` to `createChat()` or `new Chat()` when you use `offline`. Then saved messages show before the first connection.
+- The hook never marks messages as read. Call `markRead()` when the user sees them.
+- `useConversations(chat)`, `useConnection(chat)` and `useUnread(chat)` give the chat list, the connection state and the unread counts. All hooks accept `null` while there is no chat yet.
+- On sign-out, `await chat.clearLocalData()` deletes the saved messages too.
+
 ## Guarantees
 
 - Delivery is **at least once**; the SDK de-duplicates by message id and `seq`.
@@ -138,6 +158,8 @@ await call.setMicrophoneEnabled(false);
 await call.startScreenShare();
 await call.leave(); // a 1:1 call ends for both
 ```
+
+`call.presence` says who is there: `waiting` (nobody else has joined yet), `together` or `alone` (the others have left). It changes with the `participants` event. With `new CallClient(chat, { leaveWhenAlone: 40_000 })` this device hangs up when the others have been gone for 40 seconds. By default the call stays open.
 
 Pass `{ signal }` to `calls.start` to cancel a call that is still starting, for example when its screen closes.
 
@@ -221,6 +243,19 @@ await agent.start();
       hangUpAfterMs: 5 * 60_000,          // after the last check-in; false: never
       instructions: "Carry on with the next idea.",
     },
+  }
+  ```
+
+- More options for calls, all off by default:
+
+  ```ts
+  calls: {
+    history: 0,            // earlier chat messages the agent knows in a call, default 20
+    transcript: true,      // write what was said into the chat after the call
+    maxMinutes: 15,        // say goodbye and leave after this time
+    endForAll: true,       // end the call for everybody when the agent leaves
+    noise: "strict",       // for callers in loud places
+    sttBackup: { afterMs: 2500, keepFirst: true }, // when the next provider in `stt` is asked
   }
   ```
 

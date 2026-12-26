@@ -28,7 +28,7 @@ function mediaServer(on: Record<string, (id: string) => object[]>) {
   };
 }
 
-function link(WS: unknown) {
+function link(WS: unknown, more: object = {}) {
   const leave = vi.fn(async () => {});
   const call = new CallLink({
     call: { id: "call_1" }, WS, agentId: "mia", name: "Mia", group: false, history: [],
@@ -42,6 +42,7 @@ function link(WS: unknown) {
     join: async () => ({ url: "ws://localhost:1", token: "t" }),
     leave,
     onError: () => {},
+    ...more,
   } as never);
   return { call, leave };
 }
@@ -80,6 +81,15 @@ describe("who is in the call", () => {
     const { call, leave } = link(mediaServer(on));
     void call.start();
     await vi.advanceTimersByTimeAsync(10_000);
+    expect(leave).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves after the longest time a call may take, and not before", async () => {
+    const { call, leave } = link(mediaServer({ join: (id) => [ack(id, { peers: ["ana"] })] }), { maxMs: 120_000, silence: { checkInAfterMs: [], hangUpAfterMs: false } });
+    void call.start();
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(leave).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(35_000);
     expect(leave).toHaveBeenCalledTimes(1);
   });
 });

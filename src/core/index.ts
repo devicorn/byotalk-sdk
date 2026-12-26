@@ -1,4 +1,4 @@
-export { Chat, SDK_VERSION, type ChatOptions } from "./chat.js";
+export { Chat, SDK_VERSION, type ChatOptions, type SendInput } from "./chat.js";
 export { Conversation } from "./conversation.js";
 export { ChatError, HistoryUnavailableError } from "./errors.js";
 export { MessageStore } from "./store.js";

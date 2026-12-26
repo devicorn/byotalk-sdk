@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.13.0
+
+The additions are optional. Without the new options and imports your app behaves as before.
+
+### Added
+
+- React and React Native: hooks in `byotalk/react`. `useConversation` gives a chat screen its messages, the members who are typing, older pages, sending and retry. It fills the gap after a lost connection by itself. With `offline: true` it keeps the newest messages on the device and shows them at once, also without a connection. `useConversations`, `useConnection` and `useUnread` cover the chat list, the connection state and badges.
+- `userId` for `new Chat()` and `createChat()`: tells the client who is signed in before the first connection, so messages can be shown and written offline right after a start. `clearLocalData()` also deletes the saved messages.
+- Calls: `call.presence` says whether nobody else has joined yet (`waiting`), somebody is there (`together`) or everybody else has left (`alone`). `leaveWhenAlone` hangs up when the others have been gone for that many milliseconds.
+- AI agents: `calls.history` sets how many earlier messages of the chat the agent knows in a call. With 0 every call starts fresh. The default stays 20.
+- AI agents: `calls.transcript` writes what was said in a call into its chat. A function can change the lines first.
+- AI agents: `calls.maxMinutes` lets the agent say goodbye and leave after that time. `calls.endForAll` ends the call for everybody when the agent leaves it.
+- AI agents: `calls.noise: "strict"` for callers in loud places. The agent takes only clear voices for speech and drops text that the speech recognition made up from noise.
+- AI agents: `calls.sttBackup` sets when the next speech to text provider of a list is asked, and whether the first one keeps its place after it was slow.
+- Server: `server.calls.list()`, `get()` and `end()`.
+
+### Changed
+
+- AI agents: settings from the portal are loaded again at the start of each call, so a saved change counts for the next call. Before, a call could start with settings that were up to a minute old.
+
 ## 0.12.0
 
 ### Added

@@ -2,8 +2,9 @@
 import { createElement, useEffect, useReducer, useState, type ReactElement } from "react";
 import { NativeModules, type ViewProps } from "react-native";
 import type { Chat } from "byotalk";
-import { CallClient, type Call, type CallInfo, type CallOptions, type CallState, type Participant } from "byotalk/calls";
+import { CallClient, type Call, type CallInfo, type CallOptions, type CallPresence, type CallState, type Participant } from "byotalk/calls";
 import { manageAudio, type CallAudio } from "./audio.js";
+import { manageNotifications } from "./notifications.js";
 
 export { setAudioRoute, useCallAudio, type AudioRoute, type AudioState, type CallAudio } from "./audio.js";
 
@@ -39,16 +40,22 @@ function loadWebRTC(): WebRTC {
 export interface NativeCallOptions extends CallOptions {
   /** Where sound plays when no headset is connected. Default "auto": loudspeaker while there is video, else the earpiece. */
   audio?: CallAudio;
+  /**
+   * Android 13 and newer: ask for permission to show the "Call in progress" notification, once the first call is
+   * connected. For apps with the plugin option `backgroundAudio`. Default false: the app asks by itself, or not at all.
+   */
+  askForNotifications?: boolean;
 }
 
 /**
  * Calls for a signed-in chat. Make one per chat, right after createChat(): it receives incoming calls.
  * Same API as `CallClient` from `byotalk/calls`; WebRTC, permission prompts and sound output are handled.
  */
-export function createCalls(chat: Chat, { audio = "auto", ...options }: NativeCallOptions = {}): CallClient {
+export function createCalls(chat: Chat, { audio = "auto", askForNotifications = false, ...options }: NativeCallOptions = {}): CallClient {
   const { mediaDevices } = loadWebRTC();
   const calls = new CallClient(chat, { mediaDevices, ...options });
   manageAudio(calls, audio);
+  if (askForNotifications && audio !== "off") manageNotifications(calls);
   return calls;
 }
 
@@ -82,6 +89,8 @@ export function CallVideo({ participant, source = "camera", mirror, objectFit = 
 
 export interface CallView {
   state: CallState;
+  /** Whether somebody else is in the call: "waiting" (nobody yet), "together" or "alone" (all of them left). */
+  presence: CallPresence;
   info: CallInfo;
   participants: Participant[];
   localMedia: Call["localMedia"];
@@ -96,7 +105,7 @@ export function useCall(call: Call | null | undefined): CallView | null {
     render(); // changes between render and this effect
     return () => off.forEach((f) => f());
   }, [call]);
-  return call ? { state: call.state, info: call.info, participants: call.participants, localMedia: call.localMedia } : null;
+  return call ? { state: call.state, presence: call.presence, info: call.info, participants: call.participants, localMedia: call.localMedia } : null;
 }
 
 /** The call to show on screen: ringing here, started here or answered here. Null when there is none. */

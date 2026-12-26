@@ -1,5 +1,6 @@
 // Server SDK (`byotalk/server`): local token signing, REST client, webhook verification. Node 22+ only.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { CallInfo } from "../calls/types.js";
 import type { ServerMessage } from "../core/conversation.js";
 import { path } from "../core/util.js";
 
@@ -163,6 +164,14 @@ export class ChatServer {
     get: (id: string) => this.request("GET", path`/v1/messages/${id}`),
     update: (id: string, input: { text?: string; metadata?: Record<string, unknown>; expectedVersion: number }) => this.request("PATCH", path`/v1/messages/${id}`, input),
     delete: (id: string, opts: { hard?: boolean } = {}) => this.request("DELETE", path`/v1/messages/${id}`, undefined, { query: { hard: opts.hard ? "true" : undefined } }),
+  };
+
+  readonly calls = {
+    list: (opts: { conversationId?: string; userId?: string; live?: boolean; limit?: number; cursor?: string } = {}) =>
+      this.request<{ data: CallInfo[]; hasMore: boolean; nextCursor: string | null }>("GET", "/v1/calls", undefined, { query: { ...opts, live: opts.live === undefined ? undefined : String(opts.live) } }),
+    get: (id: string) => this.request<CallInfo>("GET", path`/v1/calls/${id}`),
+    /** Ends a call for everybody. A call that is over stays as it is. */
+    end: (id: string) => this.request("POST", path`/v1/calls/${id}/end`, undefined, { retry: true }),
   };
 
   readonly webhooks = {

@@ -8,6 +8,7 @@ import { loadOpus } from "../../src/ai/opus.js";
 import { Signaling } from "../../src/calls/signaling.js";
 import type { CallInfo, MediaGrant } from "../../src/calls/types.js";
 import { Chat, type Message } from "../../src/core/index.js";
+import { ConversationSession } from "../../src/react/session.js";
 import { ChatServer } from "../../src/server/index.js";
 import { createProject } from "./setup.js";
 
@@ -769,5 +770,107 @@ describe("calls", () => {
       return info.status === "ended" && info;
     });
     expect(c.endReason).toBe("declined");
+  });
+
+  it("takes the call settings from the portal: a fresh start, the transcript in the chat, and an end from the server", async () => {
+    const requests: LLMRequest[] = [];
+    const { a, userId, errors } = await agent({
+      ...voice,
+      llm: (r) => {
+        requests.push(r);
+        return r.channel === "voice" ? "We open at nine." : "Noted, thank you.";
+      },
+      stt: () => "When do you open",
+      calls: { history: 20 },
+    });
+    const ended: EndedCall[] = [];
+    a.on("call_ended", (c) => ended.push(c));
+    await a.start();
+    await server.request("PUT", `/v1/ai/agents/${userId}`, { callHistory: 0, callTranscript: true });
+    const { user } = await person();
+    const cid = await direct(user, userId);
+    await server.messages.send(cid, { senderId: user, text: "My order number is 4711" });
+    await until(async () => (await said(cid, userId)).length, 8_000, "the answer in the chat");
+    const p = await phone(user, cid);
+    try {
+      await until(p.talking, 8_000, "the greeting");
+      await until(() => !p.talking(), 8_000, "the end of the greeting");
+      p.speak(1_200);
+      await until(() => requests.some((r) => r.channel === "voice") && p.talking(), 8_000, "the answer in the call");
+      const asked = requests.find((r) => r.channel === "voice")!;
+      expect(last(asked)).toContain("When do you open");
+      expect(JSON.stringify(asked.messages)).not.toContain("4711");
+      const live = await server.calls.list({ live: true, conversationId: cid });
+      expect(live.data.map((c) => c.id)).toEqual([p.call.id]);
+      await until(() => !p.talking(), 8_000, "the end of the answer");
+      await server.calls.end(p.call.id);
+      await until(p.closed, 8_000, "the end of the call");
+    } finally {
+      await p.hangUp();
+    }
+    expect((await server.calls.list({ live: true, conversationId: cid })).data).toEqual([]);
+    await until(() => ended.length, 8_000, "call_ended");
+    await until(async () => (await said(cid, userId)).includes("We open at nine."), 8_000, "the transcript");
+    expect(await said(cid, user)).toContain("When do you open");
+    // The written lines are not questions: the model is not asked about them again.
+    await wait(1_500);
+    expect(requests.filter((r) => r.channel !== "voice")).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+
+  it("ends a call for everybody at the longest time that the portal allows", async () => {
+    const { a, userId, errors } = await agent({ ...voice, calls: { endForAll: true, maxMinutes: 30, silence: { hangUpAfterMs: false } } });
+    await a.start();
+    await server.request("PUT", `/v1/ai/agents/${userId}`, { maxCallMinutes: 1 });
+    const { user } = await person();
+    const p = await phone(user, await direct(user, userId));
+    const began = Date.now();
+    try {
+      await until(p.talking, 8_000, "the greeting");
+      await until(async () => (await state(p.call.id)) === "ended", 90_000, "the end of the call");
+      expect(Date.now() - began).toBeGreaterThan(50_000);
+    } finally {
+      await p.hangUp();
+    }
+    expect(errors).toEqual([]);
+  }, 110_000);
+});
+
+describe("byotalk/react", () => {
+  it("shows a conversation, sends into it, and brings it back without a connection", async () => {
+    const store = new Map<string, string>();
+    const persistence = {
+      get: async (k: string) => store.get(k) ?? null,
+      set: async (k: string, v: string) => void store.set(k, v),
+      delete: async (k: string) => void store.delete(k),
+    };
+    const { user } = await person();
+    const { user: other } = await person();
+    const cid = await direct(user, other);
+    await server.messages.send(cid, { senderId: other, text: "Are you there?" });
+    const chat = new Chat({ env, token: Chat.devToken(user), userId: user, baseUrl: API, realtimeUrl: RT, persistence });
+    chats.push(chat);
+    await chat.connect();
+    const s = new ConversationSession(chat, cid, 50);
+    const off = s.subscribe(() => {});
+    const texts = () => s.get().messages.map((m) => m.text);
+    await until(() => texts().includes("Are you there?"), 8_000, "the first message");
+    await s.send({ text: "Yes, I am here" });
+    await until(async () => (await said(cid, user)).length === 1, 8_000, "the message on the server");
+    await server.messages.send(cid, { senderId: other, text: "Good" });
+    await until(() => texts().length === 3, 8_000, "the live message");
+    expect(texts()).toEqual(["Are you there?", "Yes, I am here", "Good"]);
+    await wait(1_000);
+    off();
+    await chat.disconnect();
+
+    const offline = new Chat({ env, token: Chat.devToken(user), userId: user, baseUrl: "http://localhost:9", realtimeUrl: "ws://localhost:9", persistence, logLevel: "silent" });
+    chats.push(offline);
+    offline.connect().catch(() => {});
+    const saved = new ConversationSession(offline, cid, 50);
+    const stop = saved.subscribe(() => {});
+    await until(() => saved.get().messages.length === 3, 8_000, "the saved messages");
+    expect(saved.get().saved).toBe(true);
+    stop();
   });
 });

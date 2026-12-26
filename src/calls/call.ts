@@ -6,7 +6,7 @@ import type { Unsubscribe } from "../core/types.js";
 import { backoffDelay, Emitter, path, sleep } from "../core/util.js";
 import type { CallClient } from "./client.js";
 import { Signaling } from "./signaling.js";
-import type { CallInfo, CallState, CallStats, MediaGrant, NetworkQuality, Participant, TrackSource, VideoQuality } from "./types.js";
+import type { CallInfo, CallPresence, CallState, CallStats, MediaGrant, NetworkQuality, Participant, TrackSource, VideoQuality } from "./types.js";
 
 /** Three simulcast layers: receivers get the best one their bandwidth (and tile size) allows. */
 const CAMERA_ENCODINGS: RTCRtpEncodingParameters[] = [
@@ -66,6 +66,9 @@ export class Call {
   private leaving: Promise<void> | undefined;
   private accepting: Promise<void> | undefined;
   private giveUpTimer: ReturnType<typeof setTimeout> | null = null;
+  private aloneTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Somebody else has been in the call with this device. */
+  private met = false;
   private restarting = new Set<string>();
   private watched = new WeakSet<MediaStreamTrack>();
   private cameraWork: Promise<unknown> = Promise.resolve();
@@ -139,6 +142,12 @@ export class Call {
       cameraEnabled: !!this.local.camera && !this.mutedSources.has("camera"),
       screenSharing: !!this.local.screen,
     };
+  }
+
+  /** Whether somebody else is in the call. Changes come with the "participants" event. */
+  get presence(): CallPresence {
+    if ([...this.remotes.values()].some((r) => r.inCall)) return "together";
+    return this.met ? "alone" : "waiting";
   }
 
   /** Everyone invited, local user first, then in invitation order. */
@@ -443,6 +452,8 @@ export class Call {
     check();
     this.sendT = await this.makeTransport(sig, grant, "send", gen);
     this.recvT = await this.makeTransport(sig, grant, "recv", gen);
+    // Somebody may have left while this device was reconnecting.
+    for (const r of this.remotes.values()) r.inCall = false;
     for (const u of j.peers) this.remote(u).inCall = true;
     await sig.request("ready", { rtpCapabilities: this.device.rtpCapabilities });
     check();
@@ -795,7 +806,20 @@ export class Call {
     this.emitParticipants();
   }
 
+  /** Only while connected: during a reconnect this device cannot know who is there. */
+  private watchAlone() {
+    const after = this.client.options.leaveWhenAlone;
+    if (after === undefined || this.state !== "connected" || this.presence !== "alone") {
+      if (this.aloneTimer) clearTimeout(this.aloneTimer);
+      this.aloneTimer = null;
+      return;
+    }
+    this.aloneTimer ??= setTimeout(() => void this.leave(), after);
+  }
+
   private emitParticipants() {
+    this.met ||= this.presence === "together";
+    this.watchAlone();
     this.emitter.emit("participants", this.participants);
   }
 }

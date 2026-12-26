@@ -96,6 +96,49 @@ export function energyDetector(): VoiceDetector {
   };
 }
 
+/** Noise looks regular for a moment. A vowel stays regular for at least this many frames. */
+const VOWEL_FRAMES = 3;
+/** The ring of a knock dies away faster than this from one frame to the next, a vowel does not. */
+const RING_FALL_DB = 3;
+const STRICT_PITCH_HOLD_FRAMES = 14;
+const STRICT_BELOW_SPEAKER_DB = 20;
+const STRICT_SPEAKER_THRESHOLD_MAX_DB = -36;
+
+/**
+ * For `calls.noise: "strict"`: only a sound with a pitch that lasts is speech, however loud it is. Taps, wind, typing and
+ * people in the background stop the agent less often. The price: it does not hear whispering, and very soft speakers less well.
+ */
+export function strictDetector(): VoiceDetector {
+  const recent: number[] = [];
+  const pitch = pitchMeter();
+  let vowel = 0;
+  let last = FLOOR_MIN_DB;
+  let sincePitch = Infinity;
+  let speaker = -Infinity;
+  return (frame) => {
+    const db = Math.max(FLOOR_MIN_DB, dbfs(rms(frame, 32768)));
+    recent.push(db);
+    if (recent.length > FLOOR_FRAMES) recent.shift();
+    const floor = recent.length < 10 ? FLOOR_MIN_DB : [...recent].sort((a, b) => a - b)[Math.floor(recent.length / 10)]!;
+    pitch.push(frame);
+    const steady = db > last - RING_FALL_DB;
+    last = db;
+    sincePitch++;
+    speaker -= 2 * (FRAME_MS / 1000);
+    const threshold = Math.max(THRESHOLD_MIN_DB, Math.min(FLOOR_MAX_DB, floor) + ABOVE_FLOOR_DB, Math.min(STRICT_SPEAKER_THRESHOLD_MAX_DB, speaker - STRICT_BELOW_SPEAKER_DB));
+    if (db <= threshold) {
+      vowel = 0;
+      return false;
+    }
+    vowel = steady && pitch.strength() >= PITCH_MIN ? vowel + 1 : 0;
+    if (vowel >= VOWEL_FRAMES) {
+      sincePitch = 0;
+      speaker = speaker === -Infinity ? db - 10 : Math.max(speaker, Math.min(db, speaker + 1));
+    }
+    return sincePitch <= STRICT_PITCH_HOLD_FRAMES;
+  };
+}
+
 export const UNFINISHED_PAUSE_MS = 1400;
 const PRE_ROLL_FRAMES = 20;
 /** Transcribing starts this early in a pause. */

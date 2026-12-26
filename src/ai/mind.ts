@@ -38,6 +38,9 @@ const DEFAULTS: AgentSettings = {
   replyLength: null,
   interruptions: null,
   pauseMs: null,
+  callHistory: null,
+  callTranscript: null,
+  maxCallMinutes: null,
 };
 
 /** The portal decides; the code fills in what the portal leaves empty. */

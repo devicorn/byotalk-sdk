@@ -9,12 +9,13 @@ import { Emitter, path } from "../core/util.js";
 import { SDK_VERSION } from "../core/version.js";
 import type { ChatServer } from "../server/index.js";
 import { CallLink } from "./call.js";
+import { type EditTranscript, saveCall } from "./call-log.js";
 import { ChatEngine, type ChatOptions, isGroup, PAUSED, retry, transient, wait } from "./chat.js";
 import { resolveLLMs, resolveSTTs, resolveTTSs } from "./fallback.js";
 import { cleanName, type ContextSource, Mind } from "./mind.js";
 import { loadOpus } from "./opus.js";
 import type { VoiceDetector } from "./turns.js";
-import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type TextToSpeech, type TTS, type Voice } from "./types.js";
+import { AgentError, type AgentSettings, type AgentTool, type AgentUser, type LLM, type SpeechToText, type STT, type STTBackup, type TextToSpeech, type TTS, type Voice } from "./types.js";
 import { type Filler, type SilenceOptions, SoundCache, type TranscriptEntry, type TurnTiming, VoiceSession, fillersOf } from "./voice.js";
 
 export interface CallOptions {
@@ -27,6 +28,14 @@ export interface CallOptions {
   maxConcurrent?: number;
   /** Replaces the built-in detection of speech, for example with a neural model. */
   detector?: () => VoiceDetector;
+  /**
+   * For callers in loud places. With `"strict"` the agent takes only clear voices for speech and drops text that the speech
+   * recognition made up from noise: taps, wind and people in the background interrupt it less often. It does not hear
+   * whispering then. Default `"normal"`.
+   */
+  noise?: "normal" | "strict";
+  /** With several providers in `stt`: when the next one is asked. By default when one fails or takes longer than 1.2 seconds. */
+  sttBackup?: STTBackup;
   /**
    * The model for calls, when it should not be the one for chat. On a call the first words must come within a second or two,
    * so use a fast model here, or the same model with little or no reasoning. Default: `llm`.
@@ -46,6 +55,25 @@ export interface CallOptions {
    * `{ checkInAfterMs: [15_000, 45_000], hangUpAfterMs: 5 * 60_000 }`. In groups the agent stays quiet.
    */
   silence?: SilenceOptions;
+  /**
+   * How many earlier messages of the chat the agent knows when it answers a call, from 0 to 100. With 0 every call starts fresh.
+   * Default 20. The portal can change it.
+   */
+  history?: number;
+  /**
+   * After a call, writes what was said into its chat: each line as a message of the person who said it, with
+   * `{ ai: true, callId, at }` in its metadata. So people can read the call later, and the agent knows about it in the chat.
+   * No agent answers these messages. A function gets the lines first and returns the ones to write, for example translated.
+   * Default false. The portal can change it. With several agents in one call, turn it on for one of them.
+   */
+  transcript?: boolean | EditTranscript;
+  /** The agent says goodbye and leaves the call after this many minutes. Default: no limit. The portal can change it. */
+  maxMinutes?: number;
+  /**
+   * End the call for everybody when the agent leaves it, also when it lost the connection for good. For calls that make no
+   * sense without the agent. Default false: a group call goes on without it.
+   */
+  endForAll?: boolean;
 }
 
 export interface AgentOptions {
@@ -102,6 +130,9 @@ const API = "https://api.byotalk.com";
 const REALTIME = "wss://rt.byotalk.com";
 const HEARTBEAT_MS = 60_000;
 const CALL_HISTORY = 20;
+/** When the agent stops: for the transcripts of its last calls. */
+const CLOSING_MS = 10_000;
+const DAY_MS = 86_400_000;
 const CALL_CLAIM_SECONDS = 15;
 const CLAIM_POLL_MS = 2_000;
 /** Longer than a call rings. */
@@ -123,6 +154,8 @@ export class ByotalkAgent {
   /** Calls being answered. Aborted when the call does not ring any more, or the agent stops. */
   private readonly ringing = new Map<string, AbortController>();
   private readonly answering = new Set<Promise<void>>();
+  /** What is left to do for calls that are over. */
+  private readonly closing = new Set<Promise<void>>();
   /** Calls that count for `maxConcurrent`, from before the agent joins until they end. */
   private readonly slots = new Set<string>();
   private full = false;
@@ -155,7 +188,7 @@ export class ByotalkAgent {
     const callBrain = o.calls && o.calls.llm ? resolveLLMs(o.calls.llm, onError) : brain;
     if (o.tools?.length && !callBrain.tools) throw invalid("The model in `calls.llm` runs its own tools. Add your tools to the graph or agent instead of `tools`");
     this.llmName = brain.name;
-    this.stt = o.stt ? resolveSTTs(o.stt, onError) : null;
+    this.stt = o.stt ? resolveSTTs(o.stt, onError, o.calls ? o.calls.sttBackup : undefined) : null;
     this.tts = o.tts ? resolveTTSs(o.tts, onError) : null;
     this.WS = o.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
     this.name = o.name ?? o.userId;
@@ -170,7 +203,12 @@ export class ByotalkAgent {
       tools: o.tools ?? [],
       instructions: o.instructions ?? "",
       context: o.context,
-      settings: o.settings ?? {},
+      settings: {
+        callHistory: o.calls?.history ?? null,
+        callTranscript: o.calls?.transcript === undefined ? null : !!o.calls.transcript,
+        maxCallMinutes: o.calls?.maxMinutes ?? null,
+        ...o.settings,
+      },
       voices: new Set((o.voices ?? []).map((v) => v.id)),
       toolFiller: !!o.calls && fillersOf(o.calls.filler).tool.length > 0,
       onError,
@@ -222,6 +260,9 @@ export class ByotalkAgent {
     await Promise.all([this.chat.stop(graceMs), Promise.race([Promise.all(this.answering).then(() => Promise.all([...this.links.values()].map((l) => l.done))), late])]);
     clearTimeout(timer);
     await Promise.all([...this.links.values()].map((l) => l.hangUp()));
+    const enough = new Promise<void>((r) => (timer = setTimeout(r, CLOSING_MS)));
+    await Promise.race([Promise.all(this.closing), enough]);
+    clearTimeout(timer);
     this.disconnect();
   }
 
@@ -435,8 +476,9 @@ export class ByotalkAgent {
     const { stt, tts, mind } = this;
     const rest = this.rest!;
     const callPath = (action: string) => path`/v1/calls/${call.id}/` + action;
+    // Fresh, because some settings count for the whole call: the earlier messages and its longest time.
     const [settings, conversation, fromAgent] = await retry(
-      () => Promise.all([mind.settings(), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]),
+      () => Promise.all([mind.settings(true), this.chat.conversation(call.conversationId), this.chat.isAgent(call.createdBy)]),
       RETRY_MS,
       signal,
     );
@@ -455,7 +497,11 @@ export class ByotalkAgent {
     this.slots.add(call.id);
     if (!(await this.claim(call.id, signal))) return null;
 
-    const [caller, history] = await Promise.all([mind.user(call.createdBy), this.chat.history(call.conversationId, group, CALL_HISTORY).catch(() => [])]);
+    const known = Math.min(100, Math.max(0, Math.floor(settings.callHistory ?? CALL_HISTORY)));
+    const [caller, history] = await Promise.all([
+      mind.user(call.createdBy),
+      known ? this.chat.history(call.conversationId, group, known).catch(() => []) : [],
+    ]);
     if (signal.aborted) return null;
     const link: CallLink = new CallLink({
       call,
@@ -468,8 +514,10 @@ export class ByotalkAgent {
       stt,
       tts,
       detector: calls.detector,
+      strict: calls.noise === "strict",
       filler: calls.filler,
       silence: calls.silence,
+      ...(settings.maxCallMinutes! > 0 ? { maxMs: Math.min(settings.maxCallMinutes! * 60_000, DAY_MS) } : {}),
       sounds: this.sounds,
       onTurn: (timing, user) => this.tell("call_turn", { ...timing, callId: call.id, conversationId: call.conversationId, user }),
       settings: () => mind.settings(),
@@ -496,10 +544,28 @@ export class ByotalkAgent {
       this.links.delete(call.id);
       this.free(call.id);
       mind.forget(call.id);
+      const work = this.close(call, transcript).finally(() => this.closing.delete(work));
+      this.closing.add(work);
       this.tell("call_ended", { ...about, transcript });
     });
     this.tell("call_started", about);
     return link;
+  }
+
+  /** After a call. Never rejects. */
+  private async close(call: CallInfo, transcript: TranscriptEntry[]): Promise<void> {
+    const { server, userId: agentId, calls = {} } = this.o;
+    const { id: callId, conversationId } = call;
+    const failed = (message: string) => (cause: unknown) => this.report(new AgentError("call_failed", message, { cause }));
+    const save = async () => {
+      if (!(await this.mind.settings(true)).callTranscript) return;
+      const edit = typeof calls.transcript === "function" ? { edit: calls.transcript } : {};
+      await saveCall({ server, agentId, callId, conversationId, transcript, ...edit });
+    };
+    await Promise.all([
+      calls.endForAll ? retry(() => server.calls.end(callId), RETRY_MS).catch(failed("The call could not be ended for everybody")) : null,
+      save().catch(failed("The transcript of a call could not be written into its chat")),
+    ]);
   }
 
   /**

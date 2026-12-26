@@ -184,6 +184,52 @@ describe("a list of speech providers", () => {
     return samples;
   };
 
+  it("waits for the first provider as long as the app says", async () => {
+    const slow = () => stt("a", async () => (await sleep(6), "from a"));
+    const b = stt("b", async () => "from b");
+    const alone = resolveSTTs([slow(), b], report, { afterMs: false }).transcribe(audio());
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(await alone).toBe("from a");
+    expect(asked).toEqual(["a"]);
+
+    asked = [];
+    const later = resolveSTTs([slow(), b], report, { afterMs: 5000 }).transcribe(audio());
+    await vi.advanceTimersByTimeAsync(4900);
+    expect(asked).toEqual(["a"]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await later).toBe("from b");
+  });
+
+  it("still asks the next provider at once when one fails and no time is set", async () => {
+    const chain = resolveSTTs([stt("a", async () => { throw http(500); }), stt("b", async () => "from b")], report, { afterMs: false });
+    expect(await chain.transcribe(audio())).toBe("from b");
+  });
+
+  it("keeps a slow first provider first when told to", async () => {
+    let wait = 6;
+    const chain = resolveSTTs([stt("a", async () => (await sleep(wait), "from a")), stt("b", async () => "from b")], report, { afterMs: 1000, keepFirst: true });
+    const one = chain.transcribe(audio());
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(await one).toBe("from b");
+    expect(errors).toEqual([]);
+    wait = 0.1;
+    asked = [];
+    const two = chain.transcribe(audio());
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await two).toBe("from a");
+    expect(asked).toEqual(["a"]);
+  });
+
+  it("does not take silence from the backup while the first provider still listens", async () => {
+    const backup = { afterMs: 1000, keepFirst: true };
+    const heard = resolveSTTs([stt("a", async () => (await sleep(2), "from a")), stt("b", async () => "")], report, backup).transcribe(audio());
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(await heard).toBe("from a");
+    const lost = resolveSTTs([stt("c", async () => { await sleep(2); throw http(500); }), stt("d", async () => "")], report, backup).transcribe(audio());
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(await lost).toBe("");
+  });
+
   it("does not ask a provider when the caller cancels at once", async () => {
     const ac = new AbortController();
     const text = resolveSTTs([stt("a", async () => "x"), stt("b", async () => "y")], report).transcribe({ ...audio(), signal: ac.signal });

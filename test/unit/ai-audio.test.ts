@@ -186,6 +186,39 @@ describe("providers", () => {
     expect(await stt.transcribe({ wav, pcm: new Int16Array(0), sampleRate: 16_000, language: "hi-IN", signal })).toBe("hello");
     expect(heard[0]).toMatchObject({ mediaType: "audio/wav", providerOptions: { x: { language: "hi-IN" } } });
   });
+  it("asks Whisper models how sure they are, only when strict", async () => {
+    let answer: unknown = {};
+    let form = "";
+    const server = createServer((req, res) => {
+      const parts: Buffer[] = [];
+      req.on("data", (c: Buffer) => parts.push(c));
+      req.on("end", () => {
+        form = Buffer.concat(parts).toString("latin1");
+        res.end(JSON.stringify(answer));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const ask = (model: string, strict?: boolean) => resolveSTT({ baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model })
+        .transcribe({ wav, pcm: new Int16Array(0), sampleRate: 16_000, signal, ...(strict ? { strict } : {}) });
+      answer = { text: "Please send it.", segments: [{ start: 0, end: 1, avg_logprob: -1.2 }] };
+      expect(await ask("whisper-large-v3")).toBe("Please send it.");
+      expect(form).toMatch(/name="response_format"\r\n\r\njson\r\n/);
+      expect(form).not.toContain('name="temperature"');
+      expect(await ask("other", true)).toBe("Please send it.");
+      expect(form).toMatch(/name="response_format"\r\n\r\njson\r\n/);
+      expect(await ask("whisper-large-v3", true)).toBe("");
+      expect(form).toMatch(/name="response_format"\r\n\r\nverbose_json\r\n/);
+      // The long, certain part counts more. A server that does not say how sure it is, is believed.
+      answer = { text: "Please send it.", segments: [{ start: 0, end: 5, avg_logprob: -0.2 }, { start: 5, end: 5.5, avg_logprob: -1.5 }] };
+      expect(await ask("whisper-large-v3", true)).toBe("Please send it.");
+      answer = { text: "Please send it." };
+      expect(await ask("whisper-large-v3", true)).toBe("Please send it.");
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
   it("speaks to OpenAI-compatible endpoints", async () => {
     const seen: string[] = [];
     const server = createServer((req, res) => {

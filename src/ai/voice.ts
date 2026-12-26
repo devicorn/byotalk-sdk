@@ -3,8 +3,8 @@
 import { CALL_RATE, dbfs, encodeWav, fade, FRAME_MS, FRAME_SAMPLES, Framer, Leveller, Resampler, rms, STT_RATE, toInt16 } from "./audio.js";
 import { guard, statusOf, STT_TIMEOUT_MS, TimeoutError, TTS_TIMEOUT_MS, within } from "./flow.js";
 import { Speakers } from "./mind.js";
-import { isBackchannel, isInvented, SentenceChunker, speakable } from "./text.js";
-import { Ear, energyDetector, type VoiceDetector } from "./turns.js";
+import { isBackchannel, isInvented, isMadeUp, SentenceChunker, speakable } from "./text.js";
+import { Ear, energyDetector, strictDetector, type VoiceDetector } from "./turns.js";
 import { AgentError, type AgentMessage, type AgentSettings, type AgentUser, type SpeechToText, type TextToSpeech } from "./types.js";
 
 export interface Line {
@@ -21,6 +21,8 @@ export interface TranscriptEntry {
   text: string;
   at: Date;
   interrupted?: boolean;
+  /** What the agent said without its fillers ("One moment, please."), when there was one. Empty if there was nothing else. */
+  answer?: string;
 }
 
 export interface ThinkRequest {
@@ -93,6 +95,8 @@ export interface VoiceOptions {
   /** Earlier chat messages of the same conversation. */
   history: AgentMessage[];
   detector?: () => VoiceDetector;
+  /** Only takes clear voices and text the model is sure about for speech. */
+  strict?: boolean;
   /** Said when an answer takes long, for example "One moment, please." */
   filler?: Filler;
   silence?: SilenceOptions;
@@ -348,6 +352,8 @@ export class VoiceSession {
   private sttLimitedUntil = 0;
   private sttMs = 0;
   private checkIns = 0;
+  /** The time for this call is over. */
+  private leaving = false;
   private readonly checkInAfter: number[];
   private quietSince = 0;
   private lastReplyAt = -Infinity;
@@ -443,7 +449,7 @@ export class VoiceSession {
     const known = this.ears.get(stream);
     if (known) return known;
     const ear = new Ear({
-      detector: (this.o.detector ?? energyDetector)(),
+      detector: (this.o.detector ?? (this.o.strict ? strictDetector : energyDetector))(),
       transcribe: (pcm, signal) => this.transcribe(pcm, signal),
       pauseMs: () => this.settings.pauseMs ?? 600,
       finishedPauseMs: () => this.settings.pauseMs ?? FINISHED_PAUSE_MS,
@@ -498,9 +504,9 @@ export class VoiceSession {
       const began = performance.now();
       const either = AbortSignal.any([signal, timeout.signal]);
       try {
-        const text = await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, signal: either }), { signal, ms: STT_TIMEOUT_MS });
+        const text = await within(this.o.stt.transcribe({ wav, pcm, sampleRate: STT_RATE, language: this.settings.language ?? undefined, ...(this.o.strict ? { strict: true } : {}), signal: either }), { signal, ms: STT_TIMEOUT_MS });
         this.sttMs = performance.now() - began;
-        return isInvented(text) ? "" : text;
+        return isInvented(text) || (this.o.strict && isMadeUp(text, pcm.length / STT_RATE)) ? "" : text;
       } catch (err) {
         if (signal.aborted) throw err;
         const limited = statusOf(err) === 429;
@@ -636,6 +642,8 @@ export class VoiceSession {
       this.quietSince = now;
     } else if (this.busy || [...this.ears.values()].some((e) => e.ear.talking && !e.ignored)) {
       this.quietSince = now;
+    } else if (this.leaving) {
+      this.goodbye();
     } else if (this.started && !this.o.group && now - this.quietSince > this.patience()) {
       this.checkIn();
     }
@@ -697,6 +705,17 @@ export class VoiceSession {
   private patience(): number {
     const hangUp = this.o.silence?.hangUpAfterMs ?? HANG_UP_MS;
     return this.checkInAfter[this.checkIns] ?? (hangUp === false ? Infinity : hangUp);
+  }
+
+  /** Ends the call politely: with a goodbye as soon as nobody is speaking. */
+  wrapUp(): void {
+    this.leaving = true;
+  }
+
+  private goodbye(): void {
+    if (!this.lastUser) return this.o.line.hangUp();
+    this.note("[The time for this call is over. Say so and say goodbye in one or two short sentences; the call ends after them.]");
+    this.respond({ instead: "Our time for this call is over. Goodbye!", endCall: true });
   }
 
   private checkIn(): void {
@@ -962,7 +981,7 @@ export class VoiceSession {
   /** `remembered` is what the model reads later, when that is not everything. */
   private said(text: string, interrupted: boolean, user?: AgentUser, remembered = text): AgentMessage {
     const mark = interrupted ? { interrupted } : {};
-    if (text) this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark });
+    if (text) this.transcript.push({ role: user ? "user" : "assistant", userId: user?.id ?? this.o.agentId, text, at: new Date(), ...mark, ...(remembered === text ? {} : { answer: remembered }) });
     const content = user && this.o.group ? this.speakers.line(user, text) : remembered;
     const turn: AgentMessage = { id: `turn-${++this.n}`, role: user ? "user" : "assistant", content, ...mark };
     if (remembered) this.history.push(turn);

@@ -14,7 +14,11 @@ module.exports = {
   ],
   // Only with backgroundAudio: Google Play asks each app that has these to explain why.
   androidBackground: {
-    permissions: ["android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_MICROPHONE"],
+    permissions: [
+      "android.permission.FOREGROUND_SERVICE",
+      "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+      "android.permission.POST_NOTIFICATIONS", // the user is only asked with askForNotifications
+    ],
     service: {
       "android:name": "com.byotalk.calls.CallService",
       "android:exported": "false",

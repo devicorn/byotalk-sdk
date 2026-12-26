@@ -2,6 +2,6 @@
 export { CallClient } from "./client.js";
 export { Call } from "./call.js";
 export type {
-  CallEndReason, CallInfo, CallKind, CallOptions, CallState, CallStats, CallStatus, NetworkQuality, Participant, ParticipantState,
+  CallEndReason, CallInfo, CallKind, CallOptions, CallPresence, CallState, CallStats, CallStatus, NetworkQuality, Participant, ParticipantState,
   TrackSource, VideoQuality,
 } from "./types.js";
