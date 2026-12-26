@@ -1,9 +1,9 @@
 // One conversation: message window, gapless event application, receipts, typing (docs/09 §3–4, docs/08 §7).
-import type { Chat } from "./chat.js";
+import type { Chat, SendInput } from "./chat.js";
 import { ChatError } from "./errors.js";
 import { MessageStore } from "./store.js";
 import type { Attachment, Json, Member, MemberEvent, Message, UploadInput, Unsubscribe, WireData } from "./types.js";
-import { backoffDelay, Emitter, path, uuidv7 } from "./util.js";
+import { backoffDelay, Emitter, path } from "./util.js";
 
 export interface ServerMessage {
   id: string;
@@ -152,44 +152,14 @@ export class Conversation {
   // ------------------------------------------------------------------ sending
 
   /** Resolves on ack. Network problems do not reject: the message stays pending and is retried. */
-  send(input: { text?: string; replyTo?: string; attachments?: (string | Attachment)[]; metadata?: Json }): Promise<Message> {
-    const clientMsgId = uuidv7();
-    const attachments = (input.attachments ?? []).map((a) => (typeof a === "string" ? a : a.id));
-    const pending: Message = {
-      id: null,
-      clientMsgId,
-      conversationId: this.id,
-      seq: null,
-      senderId: this.chat.userId ?? "",
-      text: input.text ?? null,
-      replyTo: input.replyTo ?? null,
-      attachments: (input.attachments ?? []).filter((a): a is Attachment => typeof a !== "string"),
-      metadata: input.metadata ?? {},
-      version: 1,
-      status: "sending",
-      createdAt: new Date().toISOString(),
-      editedAt: null,
-      deletedAt: null,
-    };
-    this.messages.addPending(pending);
+  send(input: SendInput): Promise<Message> {
+    const entry = this.chat.outbox.create(this.id, input);
+    this.messages.addPending(this.chat.outbox.toPending(entry));
     if (this.lastTypingSent) {
       this.chat.transport.send("typing", { cid: this.id, state: "stop" });
       this.lastTypingSent = 0;
     }
-    return this.chat.outbox.enqueue({
-      clientMsgId,
-      cid: this.id,
-      payload: {
-        cid: this.id,
-        clientMsgId,
-        ...(input.text !== undefined ? { text: input.text } : {}),
-        ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-        ...(attachments.length ? { attachments } : {}),
-        ...(input.metadata ? { metadata: input.metadata } : {}),
-      },
-      ...(pending.attachments.length ? { attachments: pending.attachments } : {}),
-      createdAt: Date.now(),
-    });
+    return this.chat.outbox.enqueue(entry);
   }
 
   /** Retries a failed message with the same clientMsgId (dedup makes this safe). */

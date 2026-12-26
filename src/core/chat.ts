@@ -8,7 +8,7 @@ import { RestClient } from "./rest.js";
 import { Transport, type WebSocketCtor } from "./transport.js";
 import type { Attachment, ConnectionState, ConversationSummary, Json, Message, Page, PersistenceAdapter, Presence, SearchHit, Unsubscribe, WireData, WireFrame } from "./types.js";
 import { UnreadTracker, type PreviewMode, type UnreadConversation, type UnreadState } from "./unread.js";
-import { backoffDelay, callAll, Emitter, path } from "./util.js";
+import { backoffDelay, callAll, Emitter, path, uuidv7 } from "./util.js";
 import { Uploader } from "./uploader.js";
 
 export { SDK_VERSION };
@@ -17,6 +17,11 @@ export interface ChatOptions {
   env: string;
   /** A token, or a function that returns one (called before expiry and after token_expired). */
   token: TokenSource;
+  /**
+   * The id of the signed-in user, when your app knows it before connecting. Data on the device is stored per user: with it,
+   * messages written while the app starts offline are stored at once, and `byotalk/react` can show saved messages offline.
+   */
+  userId?: string;
   baseUrl?: string;
   realtimeUrl?: string;
   persistence?: PersistenceAdapter;
@@ -30,6 +35,14 @@ export interface ChatOptions {
    * text, "none" drops the sender). `persistPreview`: also store previews in the persisted snapshot (off by default).
    */
   unread?: { preview?: PreviewMode; persistPreview?: boolean };
+}
+
+/** A new message: text, a reply, uploaded attachments (or their ids) and your own data. */
+export interface SendInput {
+  text?: string;
+  replyTo?: string;
+  attachments?: (string | Attachment)[];
+  metadata?: Json;
 }
 
 interface OutboxEntry {
@@ -52,18 +65,51 @@ const HOLD_ATTEMPTS = 5;
 class Outbox {
   private entries = new Map<string, OutboxEntry>();
   private waiters = new Map<string, { resolve: (m: Message) => void; reject: (e: ChatError) => void }[]>();
-  private failedEntries = new Map<string, OutboxEntry>();
+  private failedEntries = new Map<string, { entry: OutboxEntry; error: ChatError }>();
   /** The running send loop of each conversation. */
   private pumps = new Map<string, Promise<void>>();
   private attempts = new Map<string, number>();
   /** Messages waiting for their next attempt. */
   private resendTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private watchers = new Set<(cid: string | null, sent?: Message) => void>();
+  /** The stored messages are read once per user. */
+  private loaded: { user: string; run: Promise<void> } | null = null;
+  /** Changes with every clear(): work that started before it must not bring anything back. */
+  private epoch = 0;
 
   constructor(private readonly chat: Chat) {}
+
+  /** Internal: called when messages of a conversation wait, fail or are sent (`sent` is that message); null means all conversations. */
+  watch(cb: (cid: string | null, sent?: Message) => void): Unsubscribe {
+    this.watchers.add(cb);
+    return () => void this.watchers.delete(cb);
+  }
+
+  /** Builds a new message for a conversation that may not be loaded; pass it to enqueue(). */
+  create(cid: string, input: SendInput): OutboxEntry {
+    const clientMsgId = uuidv7();
+    const all = input.attachments ?? [];
+    const known = all.filter((a): a is Attachment => typeof a !== "string");
+    return {
+      clientMsgId,
+      cid,
+      payload: {
+        cid,
+        clientMsgId,
+        ...(input.text !== undefined ? { text: input.text } : {}),
+        ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+        ...(all.length ? { attachments: all.map((a) => (typeof a === "string" ? a : a.id)) } : {}),
+        ...(input.metadata ? { metadata: input.metadata } : {}),
+      },
+      ...(known.length ? { attachments: known } : {}),
+      createdAt: Date.now(),
+    };
+  }
 
   enqueue(e: OutboxEntry): Promise<Message> {
     this.entries.set(e.clientMsgId, e);
     void this.persist();
+    callAll(this.watchers, e.cid);
     return this.start(e);
   }
 
@@ -71,8 +117,9 @@ class Outbox {
     const failed = this.failedEntries.get(clientMsgId);
     if (failed) {
       this.failedEntries.delete(clientMsgId);
-      this.entries.set(clientMsgId, { ...failed, createdAt: Date.now() });
+      this.entries.set(clientMsgId, { ...failed.entry, createdAt: Date.now() });
       void this.persist();
+      callAll(this.watchers, failed.entry.cid);
     }
     const e = this.entries.get(clientMsgId);
     if (!e) return Promise.reject(new ChatError({ code: "not_found", type: "not_found", message: "Message is not in the outbox" }));
@@ -89,12 +136,22 @@ class Outbox {
     await Promise.all([...new Set([...this.entries.values()].map((e) => e.cid))].map((cid) => this.pump(cid)));
   }
 
-  /** Shows the messages of an earlier session that are still waiting to be sent. */
+  /** Shows the messages that are not sent yet, e.g. those of an earlier session. */
   restore(conv: Conversation) {
-    for (const e of [...this.entries.values()].sort((a, b) => a.createdAt - b.createdAt)) {
-      if (e.cid !== conv.id || conv.messages.getByClientId(e.clientMsgId)) continue;
-      conv.messages.addPending(this.toMessage(e, { id: null, seq: null, createdAt: new Date(e.createdAt).toISOString(), status: "sending" }));
-    }
+    for (const m of this.pending(conv.id)) if (!conv.messages.getByClientId(m.clientMsgId!)) conv.messages.addPending(m);
+  }
+
+  /** The messages of a conversation that wait to be sent or failed, oldest first. */
+  pending(cid: string): Message[] {
+    return [...[...this.entries.values()].map((entry) => ({ entry, error: undefined })), ...this.failedEntries.values()]
+      .filter((x) => x.entry.cid === cid)
+      .sort((a, b) => a.entry.createdAt - b.entry.createdAt)
+      .map((x) => this.toPending(x.entry, x.error));
+  }
+
+  toPending(e: OutboxEntry, error?: ChatError): Message {
+    const m = this.toMessage(e, { id: null, seq: null, createdAt: new Date(e.createdAt).toISOString(), status: error ? "failed" : "sending" });
+    return error ? { ...m, error } : m;
   }
 
   private toMessage(e: OutboxEntry, state: Pick<Message, "id" | "seq" | "createdAt" | "status">): Message {
@@ -163,6 +220,7 @@ class Outbox {
       const conv = this.chat.cached(e.cid);
       conv?.messages.reconcile(e.clientMsgId, ack);
       const msg = conv?.messages.get(ack.id) ?? this.toMessage(e, { id: ack.id, seq: ack.seq, createdAt: ack.createdAt, status: "sent" });
+      callAll(this.watchers, e.cid, msg);
       for (const w of this.takeWaiters(e.clientMsgId)) w.resolve(msg);
       return true;
     } catch (err) {
@@ -199,36 +257,54 @@ class Outbox {
     this.attempts.delete(e.clientMsgId);
     this.entries.delete(e.clientMsgId);
     void this.persist();
-    this.failedEntries.set(e.clientMsgId, e); // retry() can resend it with the same clientMsgId
+    this.failedEntries.set(e.clientMsgId, { entry: e, error: err }); // retry() can resend it with the same clientMsgId
     const conv = this.chat.cached(e.cid);
     conv?.messages.markFailed(e.clientMsgId, err);
     const m = conv?.messages.getByClientId(e.clientMsgId);
     const waiters = this.takeWaiters(e.clientMsgId);
     if (m) conv!.emitFailed(m);
+    callAll(this.watchers, e.cid);
     for (const w of waiters) w.reject(err);
   }
 
-  async load() {
+  /** Reads the messages that an earlier session left; does nothing while the user is not known. */
+  load(): Promise<void> {
+    const user = this.chat.userId;
+    if (!user) return Promise.resolve();
+    if (this.loaded?.user !== user) this.loaded = { user, run: this.read() };
+    return this.loaded.run;
+  }
+
+  private async read() {
+    const epoch = this.epoch;
     const raw = await this.chat.persistence.get(this.chat.key("outbox"));
-    if (!raw) return;
+    if (!raw || epoch !== this.epoch) return;
     try {
       for (const e of JSON.parse(raw) as OutboxEntry[]) if (!this.entries.has(e.clientMsgId)) this.entries.set(e.clientMsgId, e);
     } catch {
       /* corrupt entry: ignore */
     }
+    if (this.entries.size) callAll(this.watchers, null);
   }
 
   /** The user signed out or another one signed in: nothing written by the old user may be sent any more. */
   clear() {
+    this.epoch++;
+    this.loaded = null;
     for (const t of this.resendTimers.values()) clearTimeout(t);
     const err = new ChatError({ code: "signed_out", type: "authentication", message: "Signed out before the message was sent" });
     const waiters = [...this.waiters.values()].flat();
     for (const m of [this.resendTimers, this.attempts, this.entries, this.failedEntries, this.waiters, this.pumps]) m.clear();
     for (const w of waiters) w.reject(err);
+    callAll(this.watchers, null);
   }
 
   async persist() {
     if (!this.chat.userId) return;
+    // Never write over what an earlier session left before it was read.
+    const epoch = this.epoch;
+    await this.load();
+    if (epoch !== this.epoch) return;
     await this.chat.persistence.set(this.chat.key("outbox"), JSON.stringify([...this.entries.values()]));
   }
 }
@@ -299,6 +375,8 @@ export class Chat {
   private retries = new Map<string, ReturnType<typeof setTimeout>>();
   /** Internal: run at the start of disconnect(), while the socket is still open. */
   readonly closers = new Set<() => void>();
+  /** Internal: run by clearLocalData(). Each stops writing messages to the device and waits for a write that is under way. */
+  readonly cleaners = new Set<() => Promise<void>>();
 
   constructor(opts: ChatOptions) {
     if (!opts?.env) throw new ChatError({ code: "invalid_request", type: "invalid_request", message: "env is required" });
@@ -323,7 +401,8 @@ export class Chat {
     this.receipts = new ReceiptBatcher(this);
     this.uploader = new Uploader(this.rest);
     this.level = { silent: 0, error: 1, warn: 2, info: 3, debug: 4 }[opts.logLevel ?? "warn"];
-    if (typeof opts.token === "string" && opts.token.startsWith("dev:")) this._userId = opts.token.slice(4);
+    if (opts.userId) this._userId = opts.userId;
+    else if (typeof opts.token === "string" && opts.token.startsWith("dev:")) this._userId = opts.token.slice(4);
     this.tracker = new UnreadTracker({
       me: () => this._userId ?? undefined,
       requestSync: () => this.scheduleBaseline(),
@@ -374,13 +453,33 @@ export class Chat {
     return p;
   }
 
-  /** Deletes what this user left in persistence (unsent messages, sync cursor, unread snapshot). Call on sign-out, before disconnect. */
+  /**
+   * Deletes what this user left in persistence (unsent messages, sync cursor, unread snapshot, messages saved by `byotalk/react`).
+   * Call on sign-out, before disconnect.
+   */
   async clearLocalData(): Promise<void> {
     this.cancelSnapshot();
     // In memory too: on the next sign-in with this client they would be sent as that user, or written back.
     this.outbox.clear();
     this.syncCursor = null;
-    await Promise.all(["outbox", "cursor", "unread"].map((k) => this.persistence.delete(this.key(k))));
+    await Promise.all([...["outbox", "cursor", "unread"].map((k) => this.persistence.delete(this.key(k))), this.deleteHistory()]);
+  }
+
+  /** The messages that `byotalk/react` saved: one key per conversation, and a list of those conversations. */
+  private async deleteHistory() {
+    const index = this.key("history");
+    const prefix = this.key("history:"); // before the first await: the user may change meanwhile
+    await Promise.all([...this.cleaners].map((stop) => stop()));
+    const raw = await this.persistence.get(index);
+    if (!raw) return;
+    let ids: string[] = [];
+    try {
+      ids = JSON.parse(raw) as string[];
+    } catch {
+      /* corrupt list: nothing to find with it */
+    }
+    await Promise.all(ids.map((id) => this.persistence.delete(prefix + id)));
+    await this.persistence.delete(index); // last: a delete that fails can be tried again
   }
 
   /** Closes the connection and leaves an active call. A `connect()` that has not finished rejects with `disconnected`. */
