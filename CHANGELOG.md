@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.1
+
+### Fixed
+
+- AI agents: when a caller goes on talking after a short pause, the sound before the pause is not sent to speech to text again. Its text is kept and joined with the rest. Callers who pause often cost less, and the text of a long turn is ready sooner.
+
 ## 0.13.0
 
 The additions are optional. Without the new options and imports your app behaves as before.

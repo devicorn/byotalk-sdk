@@ -151,6 +151,8 @@ const MAX_GAP_MS = 1000;
 const MAX_PART_MS = 30_000;
 /** Shorter sounds are clicks and coughs. */
 const MIN_VOICED_MS = 100;
+/** With less speech than this a piece is hard to understand on its own, so it is sent again with what follows. */
+const KEEP_VOICED_MS = 1000;
 /** Without a pause for this long, look whether there are words at all. Doubles each time there are none. */
 const PROBE_MS = 5_000;
 const PROBE_LIMITED_MS = 8_000;
@@ -187,6 +189,18 @@ interface Attempt {
   upTo: number;
   /** undefined while running, null after a failure. */
   text: string | null | undefined;
+  /** The amount of speech in it. */
+  voicedMs: number;
+  /** Its own piece of the turn, without the parts before it. Null when there was nothing new to send. */
+  own: Part | null;
+}
+
+/** A piece of a turn that is not sent again. */
+interface Part {
+  pcm: Int16Array;
+  text: Promise<string | null>;
+  /** The second and last request, after a failure. */
+  again?: Promise<string | null>;
 }
 
 export class Ear {
@@ -208,8 +222,12 @@ export class Ear {
   /** A provider that just failed is not asked again at once. */
   private noProbeBefore = 0;
   private attempt: Attempt | null = null;
-  /** Finished 30 second parts of a very long turn. */
-  private parts: Promise<string | null>[] = [];
+  /** What was said before the last pauses, and finished 30 second parts of a very long turn. `audio` starts after them. */
+  private parts: Part[] = [];
+  /** The amount of speech in `audio`. */
+  private partVoicedMs = 0;
+  /** Requests that went on although talking went on. */
+  private kept: AbortController[] = [];
   private partSignal = new AbortController();
   private nextTimestamp: number | null = null;
   private lastFrameAt = 0;
@@ -263,7 +281,7 @@ export class Ear {
       this.audio = this.recent;
       this.recent = [];
       this.audioMs = (this.audio.reduce((n, a) => n + a.length, 0) / STT_RATE) * 1000;
-      this.voicedMs = 3 * ms;
+      this.voicedMs = this.partVoicedMs = 3 * ms;
       this.silentMs = 0;
       this.turnMs = this.audioMs;
       this.unbrokenMs = 0;
@@ -279,11 +297,14 @@ export class Ear {
     }
     this.turnMs += ms;
     this.unbrokenMs += ms;
-    if (voice) this.voicedMs += ms;
+    if (voice) {
+      this.voicedMs += ms;
+      this.partVoicedMs += ms;
+    }
     if (voice && this.flags.slice(-3).filter(Boolean).length >= 2) {
       // Talking goes on: what was transcribed so far is only a part.
       this.silentMs = 0;
-      this.dropAttempt();
+      this.resume();
       this.o.onVoice(this.voicedMs);
       if (this.attempt || !this.audio) return;
       const early = this.o.early?.() ?? true;
@@ -300,10 +321,11 @@ export class Ear {
   probe(): void {
     if (!this.audio || this.words || this.probing || this.attempt || this.voicedMs < MIN_VOICED_MS || this.turnMs < this.noProbeBefore) return;
     const turn = this.turn;
-    const upTo = this.audio.length;
+    const audio = this.audio;
+    const upTo = audio.length;
     this.probing = true;
     this.nextProbe = this.turnMs + this.probeAfter;
-    void this.o.transcribe(join(this.audio), this.partSignal.signal).catch(() => null).then((text) => {
+    void this.o.transcribe(join(audio), this.partSignal.signal).catch(() => null).then((text) => {
       if (this.closed || turn !== this.turn || !this.audio) return;
       this.probing = false;
       if (text === null) {
@@ -312,7 +334,7 @@ export class Ear {
       }
       if (text.trim()) return this.understood();
       // A pause has begun, or an earlier part had words: the usual way decides.
-      if (this.attempt || this.words || this.parts.length) return;
+      if (this.attempt || this.words || this.parts.length || this.audio !== audio) return;
       this.probeAfter = Math.min(MAX_PROBE_MS, this.probeAfter * 2);
       this.end("", "noise", upTo);
     });
@@ -330,6 +352,7 @@ export class Ear {
     this.closed = true;
     this.attempt?.controller.abort();
     this.attempt = null;
+    for (const c of this.kept) c.abort();
     this.partSignal.abort();
     this.audio = null;
   }
@@ -386,11 +409,14 @@ export class Ear {
   }
 
   private start(forced = false): void {
-    const attempt: Attempt = { controller: new AbortController(), forced, upTo: this.audio!.length, text: undefined };
+    const controller = new AbortController();
+    // Only a click since the last part: there is nothing new to understand.
+    const own = this.parts.length && this.partVoicedMs < MIN_VOICED_MS ? null : this.ask(controller.signal);
+    const attempt: Attempt = { controller, forced, upTo: this.audio!.length, text: undefined, voicedMs: this.partVoicedMs, own };
     this.attempt = attempt;
     if (!forced) this.early++;
-    const last = this.o.transcribe(join(this.audio!), attempt.controller.signal);
-    void Promise.all([...this.parts, last.catch(() => null)]).then((texts) => {
+    const before = this.parts.map(async (p) => (await p.text) ?? (await (p.again ??= this.o.transcribe(p.pcm, this.partSignal.signal).catch(() => null))));
+    void Promise.all(own ? [...before, own.text] : before).then((texts) => {
       if (this.attempt !== attempt) return;
       const known = texts.filter((t) => t !== null);
       attempt.text = known.length ? known.map((t) => t.trim()).filter(Boolean).join(" ") : null;
@@ -400,15 +426,38 @@ export class Ear {
   }
 
   private cutPart(): void {
-    this.parts.push(this.o.transcribe(join(this.audio!), this.partSignal.signal).catch(() => null));
+    this.parts.push(this.ask(this.partSignal.signal));
     this.audio = [];
     this.audioMs = 0;
+    this.partVoicedMs = 0;
   }
 
-  private dropAttempt(): void {
-    if (this.attempt?.forced) return;
-    this.attempt?.controller.abort();
+  /** Has the sound since the last part transcribed. */
+  private ask(signal: AbortSignal): Part {
+    const pcm = join(this.audio!);
+    return { pcm, text: this.o.transcribe(pcm, signal).catch(() => null) };
+  }
+
+  /** Talking goes on after a pause. What was sent during the pause is kept, so that no sound is paid for twice. */
+  private resume(): void {
+    const { attempt } = this;
+    if (!attempt || attempt.forced) return;
     this.attempt = null;
+    const { own } = attempt;
+    // Without words, after a failure or with too little speech the whole piece is sent again later.
+    if (!own || attempt.text === "" || attempt.text === null || attempt.voicedMs < KEEP_VOICED_MS) return attempt.controller.abort();
+    this.parts.push(own);
+    this.kept.push(attempt.controller);
+    this.audio = this.audio!.slice(attempt.upTo);
+    this.audioMs = (this.audio.reduce((n, a) => n + a.length, 0) / STT_RATE) * 1000;
+    this.partVoicedMs -= attempt.voicedMs;
+    const { turn } = this;
+    void own.text.then((text) => {
+      if (this.closed || turn !== this.turn || !this.audio) return;
+      if (text?.trim()) this.understood();
+      // It was a noise. It must not count as something that was said.
+      else if (text !== null) this.parts = this.parts.filter((p) => p !== own);
+    });
   }
 
   private understood(): void {
@@ -423,6 +472,7 @@ export class Ear {
     this.audio = null;
     this.attempt = null;
     this.parts = [];
+    this.kept = [];
     this.flags = [];
     this.o.onEnd(text, how, quietMs);
   }
