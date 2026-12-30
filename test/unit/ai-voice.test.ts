@@ -233,7 +233,8 @@ describe("voice session", () => {
     await c.say("Wait, stop please.", 1300);
     const before = c.playedFrames;
     await c.run(500);
-    await c.say("Wait, stop please. What is the price?", 2000);
+    // Only what is new is sent: the first piece is still on its way.
+    await c.say("What is the price?", 2000);
     await c.run(4800);
     expect(c.playedFrames - before).toBeLessThan(5);
     await c.run(2500);
