@@ -23,6 +23,21 @@ export interface ChatServerOptions {
   baseUrl?: string;
 }
 
+/** A language of the built-in speech-to-text. */
+export interface SpeechLanguage {
+  /** Pass it as `language`, e.g. `hi`, `en`, `zh-Hans`. */
+  code: string;
+  name: string;
+  /** Works, with more mistakes than the others. */
+  beta: boolean;
+}
+export interface Transcription {
+  text: string;
+  /** The language that was used, e.g. `hi` for `hi-IN`. */
+  language: string;
+  durationMs: number;
+}
+
 export class ByotalkApiError extends Error {
   constructor(
     readonly status: number,
@@ -164,6 +179,28 @@ export class ChatServer {
     get: (id: string) => this.request("GET", path`/v1/messages/${id}`),
     update: (id: string, input: { text?: string; metadata?: Record<string, unknown>; expectedVersion: number }) => this.request("PATCH", path`/v1/messages/${id}`, input),
     delete: (id: string, opts: { hard?: boolean } = {}) => this.request("DELETE", path`/v1/messages/${id}`, undefined, { query: { hard: opts.hard ? "true" : undefined } }),
+  };
+
+  /** Built-in speech-to-text: runs on the ByoTalk server, needs no key of a speech provider. */
+  readonly speech = {
+    /** What the server can transcribe. `available` is false when it is switched off there. */
+    languages: () => this.request<{ available: boolean; data: SpeechLanguage[] }>("GET", "/v1/ai/transcriptions/languages"),
+    /**
+     * The text of a recording of at most 60 seconds: WAV, 16-bit PCM, mono, 16 kHz. `language` is needed, it is not
+     * detected. Text is "" when nobody speaks. Does not retry by itself.
+     */
+    transcribe: async (wav: Uint8Array, opts: { language: string; signal?: AbortSignal }): Promise<Transcription> => {
+      const timeout = AbortSignal.timeout(REQUEST_MS);
+      const res = await fetch(`${this.baseUrl}/v1/ai/transcriptions?language=${encodeURIComponent(opts.language)}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.secret}`, "content-type": "audio/wav" },
+        body: wav as Uint8Array<ArrayBuffer>,
+        signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+      });
+      const json = parseJson(await res.text());
+      if (res.ok && typeof json?.text === "string") return { text: json.text, language: json.language, durationMs: json.durationMs };
+      throw new ByotalkApiError(res.ok ? 502 : res.status, json?.error?.code ?? "internal", json?.error?.message ?? res.statusText, json?.error?.requestId);
+    },
   };
 
   readonly calls = {

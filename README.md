@@ -219,6 +219,7 @@ await agent.start();
 ```
 
 - `llm` as `{ baseUrl, model, apiKey }` covers every OpenAI-compatible endpoint: OpenRouter, DeepSeek, GLM, Ollama, your own gateway. For OpenAI itself with `tools`, pass a Vercel AI SDK or LangChain model (Responses API).
+- No speech-to-text provider? `stt: byotalkSTT(server, { language: "hi" })` from `byotalk/ai` uses the one that runs on the ByoTalk server, without another key. It hears one language at a time; `await server.speech.languages()` lists them, `hi` covers Hindi and Hinglish. A language set in the portal wins. Names and phone numbers are its weak side: let the agent repeat them, or use a provider of your own. `stt: [byotalkSTT(server, { language: "en" }), openai]` keeps a backup. `tts` and `llm` still need a provider.
 - `llm`, `stt` and `tts` also take a list, such as `stt: [groq, openai]`. When one provider fails or hangs, the next one answers. The voice from the settings belongs to the first `tts`; give the others their own voice.
 - Rules, voice and behaviour can be changed in the dashboard (**AI agents**) without a deploy. Dashboard rules have priority over `instructions` and `context`.
 - Pauses, interruptions, background noise, several messages in a row, retries and duplicate events are handled for you.

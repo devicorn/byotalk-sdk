@@ -1,4 +1,5 @@
 // The speech layer: whatever is passed as `stt` and `tts` becomes one contract each.
+import type { ChatServer } from "../server/index.js";
 import { AudioDecoder } from "./audio.js";
 import { endpointHeaders, endpointUrl, failure, isAiSdkModel, isEndpoint, isRecord } from "./brain.js";
 import { AgentError, type AudioSource, type OpenAICompatible, type SpeechToText, type STT, type STTFunction, type STTRequest, type TextToSpeech, type TTS, type TTSFunction, type TTSRequest } from "./types.js";
@@ -59,6 +60,35 @@ export function transcription(model: object, options: TranscriptionOptions = {})
       const providerOptions = typeof options.providerOptions === "function" ? options.providerOptions(req.language) : options.providerOptions;
       const r = await m.doGenerate({ audio: req.wav, mediaType: "audio/wav", providerOptions: providerOptions ?? {}, abortSignal: req.signal });
       return r.text.trim();
+    },
+  };
+}
+
+export interface ByotalkSTTOptions {
+  /** What callers speak, e.g. `hi` (Hindi and Hinglish), `en`, `es`. A language set in the portal wins. */
+  language: string;
+}
+
+/**
+ * ByoTalk's own speech-to-text as `stt`: no speech provider and no key for one. It hears one language at a time, see
+ * `server.speech.languages()`. Put a provider of your own behind it in a list to have a backup.
+ */
+export function byotalkSTT(server: ChatServer, options: ByotalkSTTOptions): SpeechToText {
+  if (typeof (server as Partial<ChatServer> | undefined)?.speech?.transcribe !== "function") throw new AgentError("invalid_config", "byotalkSTT() needs a ChatServer from byotalk/server");
+  if (!options?.language) throw new AgentError("invalid_config", "byotalkSTT() needs a `language`, such as { language: \"en\" }");
+  return {
+    kind: "byotalk-stt",
+    name: "byotalk",
+    async transcribe(req) {
+      req.signal.throwIfAborted();
+      try {
+        return (await server.speech.transcribe(req.wav, { language: req.language ?? options.language, signal: req.signal })).text.trim();
+      } catch (err) {
+        if (!(err instanceof Error) || typeof (err as { status?: unknown }).status !== "number") throw err;
+        const { status, code } = err as Error & { status: number; code?: string };
+        const why = status === 404 ? "this ByoTalk server has no built-in speech-to-text, update it" : err.message;
+        throw new AgentError("stt_failed", `ByoTalk speech-to-text answered ${status}${code ? ` ${code}` : ""}: ${why}`, { cause: err });
+      }
     },
   };
 }
