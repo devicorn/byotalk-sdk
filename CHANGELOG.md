@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.0
+
+The additions are optional. Without them your app behaves as before.
+
+### Added
+
+- AI agents: `byotalkSTT(server, { language })` from `byotalk/ai` uses ByoTalk's own speech-to-text for calls. You need no speech-to-text provider and no key for one. It knows 29 languages, such as English, Hindi with Hinglish, Spanish, Arabic, French, German, Portuguese, Japanese and Chinese. Your own provider works as before, and both can stand in one list.
+- Server: `server.speech.transcribe(wav, { language })` and `server.speech.languages()`.
+
 ## 0.13.1
 
 ### Fixed

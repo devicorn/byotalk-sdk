@@ -5,7 +5,7 @@ export type { CallLine, EditTranscript } from "./call-log.js";
 export { langgraph, type LangGraphOptions } from "./brain.js";
 export type { ChatAnswer, ChatOptions as AgentChatOptions } from "./chat.js";
 export type { ContextSource } from "./mind.js";
-export { speech, type SpeechOptions, transcription, type TranscriptionOptions } from "./speech.js";
+export { byotalkSTT, type ByotalkSTTOptions, speech, type SpeechOptions, transcription, type TranscriptionOptions } from "./speech.js";
 export type { VoiceDetector } from "./turns.js";
 export { AgentError } from "./types.js";
 export type {
