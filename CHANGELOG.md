@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
+
+The additions are optional. Without them your app behaves as before.
 
 ### Added
 
